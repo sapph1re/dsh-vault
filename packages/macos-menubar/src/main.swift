@@ -2,6 +2,49 @@ import AppKit
 import Foundation
 import Darwin
 
+// MARK: - Notch-Friendly Single-Icon Vector Menu Bar Logo (18x18pt template)
+
+func makeVaultMenubarIcon(unlocked: Bool) -> NSImage {
+    let size = NSSize(width: 18, height: 18)
+    let img = NSImage(size: size, flipped: false) { _ in
+        NSColor.black.setStroke()
+        NSColor.black.setFill()
+
+        // Symmetric pointy-top hexagon matching the DSH Vault app logo
+        let hex = NSBezierPath()
+        hex.move(to: NSPoint(x: 9.0, y: 16.6))
+        hex.line(to: NSPoint(x: 15.6, y: 12.8))
+        hex.line(to: NSPoint(x: 15.6, y: 5.2))
+        hex.line(to: NSPoint(x: 9.0, y: 1.4))
+        hex.line(to: NSPoint(x: 2.4, y: 5.2))
+        hex.line(to: NSPoint(x: 2.4, y: 12.8))
+        hex.close()
+        hex.lineWidth = 1.55
+        hex.lineJoinStyle = .round
+        hex.stroke()
+
+        let head = NSBezierPath(ovalIn: NSRect(x: 7.0, y: 8.8, width: 4.0, height: 4.0))
+        if unlocked {
+            head.lineWidth = 1.4
+            head.stroke()
+            let spark = NSBezierPath(ovalIn: NSRect(x: 7.9, y: 4.6, width: 2.2, height: 2.2))
+            spark.fill()
+        } else {
+            head.fill()
+            let stem = NSBezierPath()
+            stem.move(to: NSPoint(x: 8.1, y: 9.4))
+            stem.line(to: NSPoint(x: 9.9, y: 9.4))
+            stem.line(to: NSPoint(x: 10.4, y: 4.9))
+            stem.line(to: NSPoint(x: 7.6, y: 4.9))
+            stem.close()
+            stem.fill()
+        }
+        return true
+    }
+    img.isTemplate = true
+    return img
+}
+
 struct MenubarArgs {
     var launcherPid: pid_t = 0
     var vaultName: String = "dsh-vault"
@@ -24,7 +67,7 @@ func parseArgs() -> MenubarArgs {
         } else if a == "--no-lock-on-sleep" {
             out.lockOnSleep = false; i += 1
         } else if a == "--version" {
-            print("dsh-vault-menubar 0.2.0")
+            print("dsh-vault-menubar 0.3.0")
             exit(0)
         } else {
             i += 1
@@ -48,15 +91,16 @@ final class VaultMenubarDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         if let btn = statusItem.button {
-            btn.title = "🔓 \(config.vaultName)"
-            btn.toolTip = "dsh-vault active — click to open dashboard or lock vault"
+            btn.title = ""
+            btn.image = makeVaultMenubarIcon(unlocked: true)
+            btn.imagePosition = .imageOnly
+            btn.toolTip = "DSH Vault — Unlocked: \(config.vaultName)"
         }
 
         let menu = NSMenu()
-
-        let header = NSMenuItem(title: "Vault Unlocked: \(config.vaultName)", action: nil, keyEquivalent: "")
+        let header = NSMenuItem(title: "DSH Vault · Unlocked (\(config.vaultName))", action: nil, keyEquivalent: "")
         header.isEnabled = false
         menu.addItem(header)
         menu.addItem(NSMenuItem.separator())
@@ -72,13 +116,12 @@ final class VaultMenubarDelegate: NSObject, NSApplicationDelegate {
 
         menu.addItem(NSMenuItem.separator())
 
-        let lockNow = NSMenuItem(title: "🔒 Lock & Unmount Vault Now", action: #selector(lockVaultNow), keyEquivalent: "l")
+        let lockNow = NSMenuItem(title: "Lock & Unmount Vault Now", action: #selector(lockVaultNow), keyEquivalent: "l")
         lockNow.target = self
         menu.addItem(lockNow)
 
         statusItem.menu = menu
 
-        // Observe macOS Sleep & Screen Lock notifications
         NSWorkspace.shared.notificationCenter.addObserver(
             self,
             selector: #selector(handleSystemSleepOrLock(_:)),
@@ -92,7 +135,6 @@ final class VaultMenubarDelegate: NSObject, NSApplicationDelegate {
             object: nil
         )
 
-        // Watch launcher PID so the menubar icon exits cleanly when dsh-vault closes
         if config.launcherPid > 0 {
             parentCheckTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
                 guard let self = self else { return }
@@ -127,7 +169,8 @@ final class VaultMenubarDelegate: NSObject, NSApplicationDelegate {
         if lockTriggered { return }
         lockTriggered = true
         if let btn = statusItem.button {
-            btn.title = "🔒 Locking..."
+            btn.image = makeVaultMenubarIcon(unlocked: false)
+            btn.toolTip = "DSH Vault — Locking..."
         }
         fputs("[dsh-vault-menubar] Triggering vault lock (\(reason))\n", stderr)
         if config.launcherPid > 0 {

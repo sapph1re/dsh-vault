@@ -1,6 +1,51 @@
 import AppKit
+import SwiftUI
 import Foundation
 import Darwin
+
+// MARK: - Notch-Friendly Single-Icon Vector Menu Bar Logo (18x18pt template, ZERO text)
+
+func makeVaultMenubarIcon(unlocked: Bool) -> NSImage {
+    let size = NSSize(width: 18, height: 18)
+    let img = NSImage(size: size, flipped: false) { _ in
+        NSColor.black.setStroke()
+        NSColor.black.setFill()
+
+        // Symmetric pointy-top hexagon matching the DSH Vault app logo
+        let hex = NSBezierPath()
+        hex.move(to: NSPoint(x: 9.0, y: 16.6))
+        hex.line(to: NSPoint(x: 15.6, y: 12.8))
+        hex.line(to: NSPoint(x: 15.6, y: 5.2))
+        hex.line(to: NSPoint(x: 9.0, y: 1.4))
+        hex.line(to: NSPoint(x: 2.4, y: 5.2))
+        hex.line(to: NSPoint(x: 2.4, y: 12.8))
+        hex.close()
+        hex.lineWidth = 1.55
+        hex.lineJoinStyle = .round
+        hex.stroke()
+
+        // Keyhole core: solid = locked, hollow ring + spark dot = unlocked
+        let head = NSBezierPath(ovalIn: NSRect(x: 7.0, y: 8.8, width: 4.0, height: 4.0))
+        if unlocked {
+            head.lineWidth = 1.4
+            head.stroke()
+            let spark = NSBezierPath(ovalIn: NSRect(x: 7.9, y: 4.6, width: 2.2, height: 2.2))
+            spark.fill()
+        } else {
+            head.fill()
+            let stem = NSBezierPath()
+            stem.move(to: NSPoint(x: 8.1, y: 9.4))
+            stem.line(to: NSPoint(x: 9.9, y: 9.4))
+            stem.line(to: NSPoint(x: 10.4, y: 4.9))
+            stem.line(to: NSPoint(x: 7.6, y: 4.9))
+            stem.close()
+            stem.fill()
+        }
+        return true
+    }
+    img.isTemplate = true
+    return img
+}
 
 // MARK: - Persistent Vault Registry (stores paths only, NEVER passphrases)
 
@@ -45,14 +90,22 @@ final class VaultStore {
         return reg
     }
 
+    func removeVault(_ path: String) -> VaultRegistry {
+        var reg = load()
+        reg.vaults.removeAll { $0 == path }
+        if reg.lastSelected == path {
+            reg.lastSelected = reg.vaults.first
+        }
+        save(reg)
+        return reg
+    }
+
     func setLastSelected(_ path: String?) {
         var reg = load()
         reg.lastSelected = path
         save(reg)
     }
 }
-
-// MARK: - Helper to find repo root & node binary
 
 func resolveRepoRoot() -> String {
     if let envRoot = ProcessInfo.processInfo.environment["DSH_VAULT_REPO_ROOT"], !envRoot.isEmpty {
@@ -65,327 +118,87 @@ func resolveRepoRoot() -> String {
 }
 
 func resolveNodeBinary() -> String {
-    let candidates = [
-        "/opt/homebrew/bin/node",
-        "/usr/local/bin/node",
-        "/usr/bin/node",
-    ]
-    for c in candidates where FileManager.default.isExecutableFile(atPath: c) {
-        return c
+    for c in ["/opt/homebrew/bin/node", "/usr/local/bin/node", "/usr/bin/node"] {
+        if FileManager.default.isExecutableFile(atPath: c) { return c }
     }
     return "/usr/bin/env"
 }
 
-// MARK: - Main App Controller (GUI Window + Menu Bar + Sleep/Lock Auto-Unmount)
+// MARK: - Observable App Model
 
-final class DshVaultAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+enum MainTab: String, CaseIterable {
+    case unlock = "Unlock"
+    case create = "New Vault"
+}
+
+enum AuditBadgeState {
+    case idle, running, passed, failed
+}
+
+@MainActor
+final class VaultController: ObservableObject {
     let store = VaultStore()
     let repoRoot = resolveRepoRoot()
     let sidecarUrl = "http://127.0.0.1:43118"
 
-    var window: NSWindow!
-    var statusItem: NSStatusItem!
-    var autoLockMenuItem: NSMenuItem!
-    var statusHeaderItem: NSMenuItem!
-    var lockMenuItem: NSMenuItem!
+    @Published var selectedTab: MainTab = .unlock
+    @Published var vaults: [String] = []
+    @Published var selectedVault: String = ""
+    @Published var unlockPassphrase: String = ""
+    @Published var ramLimitMB: String = "4096"
+    @Published var diskLimitMB: String = "2048"
+    @Published var autoLockOnSleep: Bool = true
+    @Published var enableSidecar: Bool = true
+    @Published var wrapShellWithRguard: Bool = false
 
-    // Tab 1: Unlock & Launch
-    var vaultPopup: NSPopUpButton!
-    var unlockPassField: NSSecureTextField!
-    var ramLimitField: NSTextField!
-    var diskLimitField: NSTextField!
-    var autoLockCheckbox: NSButton!
-    var sidecarCheckbox: NSButton!
-    var wrapShellCheckbox: NSButton!
-    var unlockButton: NSButton!
-    var lockButton: NSButton!
-    var auditButton: NSButton!
-    var dashboardButton: NSButton!
+    // Create Vault fields
+    @Published var newVaultName: String = "main"
+    @Published var newVaultFolder: String = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Vaults").path
+    @Published var newVaultSize: String = "50g"
+    @Published var newPassphrase: String = ""
+    @Published var confirmPassphrase: String = ""
+    @Published var importExistingDsh: Bool = true
+    @Published var isCreating: Bool = false
 
-    // Tab 2: Create New Vault
-    var createNameField: NSTextField!
-    var createFolderField: NSTextField!
-    var createSizePopup: NSPopUpButton!
-    var createPassField: NSSecureTextField!
-    var createConfirmField: NSSecureTextField!
-    var importExistingCheckbox: NSButton!
-    var createButton: NSButton!
+    // Runtime state
+    @Published var activeVaultName: String? = nil
+    @Published var isLaunching: Bool = false
+    @Published var auditState: AuditBadgeState = .idle
+    @Published var showLogDrawer: Bool = false
+    @Published var lastStatusLine: String = "Ready · All vaults encrypted at rest"
+    @Published var logLines: [String] = []
+    @Published var errorBanner: String? = nil
 
-    // Shared output console
-    var logView: NSTextView!
-    var tabView: NSTabView!
+    var activeProcess: Process? = nil
+    var onMenuStateChange: (() -> Void)? = nil
+    var onHideWindow: (() -> Void)? = nil
 
-    // Active running launcher process
-    var activeLauncherProcess: Process?
-    var activeVaultName: String?
-
-    func applicationDidFinishLaunching(_ notification: Notification) {
-        setupMenuBar()
-        setupMainWindow()
-        refreshVaultList()
-        registerSleepAndLockObservers()
-
-        appendLog("DSH Vault ready. Repo: \(repoRoot)")
-        window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+    init() {
+        reloadVaults()
     }
 
-    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        showManagerWindow()
-        return true
-    }
-
-    func applicationWillTerminate(_ notification: Notification) {
-        stopActiveVaultSync()
-    }
-
-    // MARK: - Menu Bar
-
-    func setupMenuBar() {
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        updateMenuBarTitle()
-
-        let menu = NSMenu()
-        statusHeaderItem = NSMenuItem(title: "Status: Locked", action: nil, keyEquivalent: "")
-        statusHeaderItem.isEnabled = false
-        menu.addItem(statusHeaderItem)
-        menu.addItem(NSMenuItem.separator())
-
-        let showItem = NSMenuItem(title: "Show DSH Vault Manager", action: #selector(showManagerWindow), keyEquivalent: "m")
-        showItem.target = self
-        menu.addItem(showItem)
-
-        let dashItem = NSMenuItem(title: "Open Sidecar Dashboard", action: #selector(openDashboard), keyEquivalent: "d")
-        dashItem.target = self
-        menu.addItem(dashItem)
-
-        autoLockMenuItem = NSMenuItem(title: "Auto-Lock on Sleep / Screen Lock", action: #selector(toggleAutoLockFromMenu), keyEquivalent: "")
-        autoLockMenuItem.target = self
-        autoLockMenuItem.state = .on
-        menu.addItem(autoLockMenuItem)
-
-        menu.addItem(NSMenuItem.separator())
-
-        lockMenuItem = NSMenuItem(title: "🔒 Lock & Unmount Active Vault", action: #selector(lockActiveVault), keyEquivalent: "l")
-        lockMenuItem.target = self
-        lockMenuItem.isEnabled = false
-        menu.addItem(lockMenuItem)
-
-        let quitItem = NSMenuItem(title: "Quit DSH Vault", action: #selector(quitApp), keyEquivalent: "q")
-        quitItem.target = self
-        menu.addItem(quitItem)
-
-        statusItem.menu = menu
-    }
-
-    func updateMenuBarTitle() {
-        if let name = activeVaultName {
-            statusItem.button?.title = "🔓 \(name)"
-            statusHeaderItem?.title = "Unlocked: \(name)"
-            lockMenuItem?.isEnabled = true
-            lockButton?.isEnabled = true
-            unlockButton?.isEnabled = false
-        } else {
-            statusItem.button?.title = "🔒 DSH Vault"
-            statusHeaderItem?.title = "Status: All Vaults Locked"
-            lockMenuItem?.isEnabled = false
-            lockButton?.isEnabled = false
-            unlockButton?.isEnabled = true
-        }
-    }
-
-    // MARK: - Main GUI Window
-
-    func setupMainWindow() {
-        let rect = NSRect(x: 0, y: 0, width: 580, height: 520)
-        window = NSWindow(
-            contentRect: rect,
-            styleMask: [.titled, .closable, .miniaturizable],
-            backing: .buffered,
-            defer: false
-        )
-        window.title = "DSH Vault — Encrypted DeepSeek Harness Launcher"
-        window.center()
-        window.isReleasedWhenClosed = false
-        window.delegate = self
-
-        let root = NSView(frame: rect)
-        window.contentView = root
-
-        // Tab View (top 315px)
-        tabView = NSTabView(frame: NSRect(x: 16, y: 185, width: 548, height: 320))
-        let unlockTab = NSTabViewItem(identifier: "unlock")
-        unlockTab.label = "Unlock & Launch"
-        unlockTab.view = buildUnlockTabView()
-
-        let createTab = NSTabViewItem(identifier: "create")
-        createTab.label = "+ Create New Vault"
-        createTab.view = buildCreateTabView()
-
-        tabView.addTabViewItem(unlockTab)
-        tabView.addTabViewItem(createTab)
-        root.addSubview(tabView)
-
-        // Log label + ScrollView (bottom 170px)
-        let logLabel = makeLabel("Activity & Audit Log", frame: NSRect(x: 20, y: 160, width: 200, height: 18), bold: true)
-        root.addSubview(logLabel)
-
-        let scroll = NSScrollView(frame: NSRect(x: 16, y: 16, width: 548, height: 140))
-        scroll.hasVerticalScroller = true
-        scroll.borderType = .bezelBorder
-        logView = NSTextView(frame: scroll.bounds)
-        logView.isEditable = false
-        logView.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
-        logView.autoresizingMask = [.width, .height]
-        scroll.documentView = logView
-        root.addSubview(scroll)
-    }
-
-    func buildUnlockTabView() -> NSView {
-        let v = NSView(frame: NSRect(x: 0, y: 0, width: 520, height: 280))
-
-        v.addSubview(makeLabel("Encrypted Vault:", frame: NSRect(x: 16, y: 238, width: 120, height: 20)))
-        vaultPopup = NSPopUpButton(frame: NSRect(x: 136, y: 234, width: 256, height: 26), pullsDown: false)
-        vaultPopup.target = self
-        vaultPopup.action = #selector(vaultSelectionChanged)
-        v.addSubview(vaultPopup)
-
-        let addBtn = NSButton(title: "Add Existing…", target: self, action: #selector(pickExistingVault))
-        addBtn.frame = NSRect(x: 400, y: 233, width: 114, height: 28)
-        addBtn.bezelStyle = .rounded
-        v.addSubview(addBtn)
-
-        v.addSubview(makeLabel("Passphrase:", frame: NSRect(x: 16, y: 198, width: 120, height: 20)))
-        unlockPassField = NSSecureTextField(frame: NSRect(x: 136, y: 196, width: 378, height: 24))
-        unlockPassField.placeholderString = "Enter APFS vault passphrase"
-        unlockPassField.target = self
-        unlockPassField.action = #selector(unlockAndLaunch)
-        v.addSubview(unlockPassField)
-
-        v.addSubview(makeLabel("rguard RAM (MB):", frame: NSRect(x: 16, y: 158, width: 120, height: 20)))
-        ramLimitField = NSTextField(frame: NSRect(x: 136, y: 156, width: 90, height: 24))
-        ramLimitField.stringValue = "4096"
-        v.addSubview(ramLimitField)
-
-        v.addSubview(makeLabel("Disk Write (MB):", frame: NSRect(x: 246, y: 158, width: 110, height: 20)))
-        diskLimitField = NSTextField(frame: NSRect(x: 360, y: 156, width: 90, height: 24))
-        diskLimitField.stringValue = "2048"
-        v.addSubview(diskLimitField)
-
-        autoLockCheckbox = NSButton(checkboxWithTitle: "Auto-lock & unmount on Sleep / Screen Lock", target: self, action: #selector(syncAutoLockFromCheckbox))
-        autoLockCheckbox.frame = NSRect(x: 16, y: 122, width: 320, height: 20)
-        autoLockCheckbox.state = .on
-        v.addSubview(autoLockCheckbox)
-
-        sidecarCheckbox = NSButton(checkboxWithTitle: "Start Sidecar (MCP, Wakeups, Driver↔Navigator, Nested Sessions)", target: nil, action: nil)
-        sidecarCheckbox.frame = NSRect(x: 16, y: 98, width: 470, height: 20)
-        sidecarCheckbox.state = .on
-        v.addSubview(sidecarCheckbox)
-
-        wrapShellCheckbox = NSButton(checkboxWithTitle: "Wrap default SHELL globally with rguard", target: nil, action: nil)
-        wrapShellCheckbox.frame = NSRect(x: 16, y: 74, width: 350, height: 20)
-        wrapShellCheckbox.state = .off
-        v.addSubview(wrapShellCheckbox)
-
-        unlockButton = NSButton(title: "🔓 Unlock & Launch DeepSeek Harness", target: self, action: #selector(unlockAndLaunch))
-        unlockButton.frame = NSRect(x: 16, y: 26, width: 250, height: 34)
-        unlockButton.bezelStyle = .rounded
-        unlockButton.keyEquivalent = "\r"
-        v.addSubview(unlockButton)
-
-        lockButton = NSButton(title: "🔒 Lock Now", target: self, action: #selector(lockActiveVault))
-        lockButton.frame = NSRect(x: 274, y: 26, width: 108, height: 34)
-        lockButton.bezelStyle = .rounded
-        lockButton.isEnabled = false
-        v.addSubview(lockButton)
-
-        auditButton = NSButton(title: "🛡 Privacy Audit", target: self, action: #selector(runPrivacyAudit))
-        auditButton.frame = NSRect(x: 388, y: 26, width: 126, height: 34)
-        auditButton.bezelStyle = .rounded
-        v.addSubview(auditButton)
-
-        return v
-    }
-
-    func buildCreateTabView() -> NSView {
-        let v = NSView(frame: NSRect(x: 0, y: 0, width: 520, height: 280))
-
-        v.addSubview(makeLabel("Vault Name:", frame: NSRect(x: 16, y: 238, width: 120, height: 20)))
-        createNameField = NSTextField(frame: NSRect(x: 136, y: 236, width: 220, height: 24))
-        createNameField.stringValue = "main"
-        v.addSubview(createNameField)
-
-        v.addSubview(makeLabel("Max Size:", frame: NSRect(x: 370, y: 238, width: 66, height: 20)))
-        createSizePopup = NSPopUpButton(frame: NSRect(x: 438, y: 234, width: 76, height: 26), pullsDown: false)
-        createSizePopup.addItems(withTitles: ["20g", "50g", "100g", "200g"])
-        createSizePopup.selectItem(withTitle: "50g")
-        v.addSubview(createSizePopup)
-
-        v.addSubview(makeLabel("Folder:", frame: NSRect(x: 16, y: 198, width: 120, height: 20)))
-        let defaultVaultsDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Vaults").path
-        createFolderField = NSTextField(frame: NSRect(x: 136, y: 196, width: 286, height: 24))
-        createFolderField.stringValue = defaultVaultsDir
-        v.addSubview(createFolderField)
-
-        let chooseBtn = NSButton(title: "Choose…", target: self, action: #selector(pickCreateFolder))
-        chooseBtn.frame = NSRect(x: 428, y: 195, width: 86, height: 28)
-        chooseBtn.bezelStyle = .rounded
-        v.addSubview(chooseBtn)
-
-        v.addSubview(makeLabel("Passphrase:", frame: NSRect(x: 16, y: 158, width: 120, height: 20)))
-        createPassField = NSSecureTextField(frame: NSRect(x: 136, y: 156, width: 378, height: 24))
-        createPassField.placeholderString = "Minimum 8 characters"
-        v.addSubview(createPassField)
-
-        v.addSubview(makeLabel("Confirm:", frame: NSRect(x: 16, y: 122, width: 120, height: 20)))
-        createConfirmField = NSSecureTextField(frame: NSRect(x: 136, y: 120, width: 378, height: 24))
-        createConfirmField.placeholderString = "Re-enter passphrase"
-        v.addSubview(createConfirmField)
-
-        importExistingCheckbox = NSButton(checkboxWithTitle: "Import existing provider profile & keys from ~/.dsh (Venice, models, .env)", target: nil, action: nil)
-        importExistingCheckbox.frame = NSRect(x: 16, y: 84, width: 495, height: 20)
-        importExistingCheckbox.state = .on
-        v.addSubview(importExistingCheckbox)
-
-        createButton = NSButton(title: "✨ Create AES-256 Encrypted Vault", target: self, action: #selector(createNewVault))
-        createButton.frame = NSRect(x: 16, y: 26, width: 260, height: 34)
-        createButton.bezelStyle = .rounded
-        v.addSubview(createButton)
-
-        return v
-    }
-
-    func makeLabel(_ text: String, frame: NSRect, bold: Bool = false) -> NSTextField {
-        let tf = NSTextField(labelWithString: text)
-        tf.frame = frame
-        if bold { tf.font = NSFont.boldSystemFont(ofSize: 12) }
-        return tf
-    }
-
-    // MARK: - Vault List Management
-
-    func refreshVaultList() {
+    func reloadVaults() {
         let reg = store.load()
-        vaultPopup.removeAllItems()
-        if reg.vaults.isEmpty {
-            vaultPopup.addItem(withTitle: "(No vaults yet — create one in '+ Create New Vault')")
-            vaultPopup.isEnabled = false
-        } else {
-            vaultPopup.isEnabled = true
-            vaultPopup.addItems(withTitles: reg.vaults)
-            if let last = reg.lastSelected, reg.vaults.contains(last) {
-                vaultPopup.selectItem(withTitle: last)
+        // Auto-discover any ~/Vaults/*.sparsebundle if registry is empty
+        var merged = reg.vaults
+        let defaultDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Vaults")
+        if let items = try? FileManager.default.contentsOfDirectory(atPath: defaultDir.path) {
+            for item in items where item.hasSuffix(".sparsebundle") {
+                let full = defaultDir.appendingPathComponent(item).path
+                if !merged.contains(full) { merged.append(full) }
             }
         }
-    }
-
-    @objc func vaultSelectionChanged() {
-        if let sel = vaultPopup.titleOfSelectedItem, sel.hasSuffix(".sparsebundle") {
-            store.setLastSelected(sel)
+        self.vaults = merged
+        if let last = reg.lastSelected, merged.contains(last) {
+            self.selectedVault = last
+        } else if let first = merged.first {
+            self.selectedVault = first
+        } else {
+            self.selectedVault = ""
         }
     }
 
-    @objc func pickExistingVault() {
+    func addExistingVault() {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
@@ -394,109 +207,101 @@ final class DshVaultAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         panel.message = "Select an existing .sparsebundle encrypted vault"
         if panel.runModal() == .OK, let url = panel.url {
             _ = store.addVault(url.path)
-            refreshVaultList()
-            appendLog("Added vault: \(url.path)")
+            reloadVaults()
+            appendLog("Added vault: \(url.lastPathComponent)")
         }
     }
 
-    @objc func pickCreateFolder() {
+    func pickCreateFolder() {
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.canCreateDirectories = true
         panel.prompt = "Select Folder"
         if panel.runModal() == .OK, let url = panel.url {
-            createFolderField.stringValue = url.path
+            newVaultFolder = url.path
         }
     }
 
-    // MARK: - Actions
-
-    @objc func createNewVault() {
-        let name = createNameField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        let folder = createFolderField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        let size = createSizePopup.titleOfSelectedItem ?? "50g"
-        let pass = createPassField.stringValue
-        let confirm = createConfirmField.stringValue
-
+    func createVault() {
+        errorBanner = nil
+        let name = newVaultName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let folder = newVaultFolder.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty, !folder.isEmpty else {
-            showAlert("Missing Info", "Please provide a vault name and destination folder.")
+            errorBanner = "Enter a vault name and destination folder."
             return
         }
-        guard pass.count >= 8 else {
-            showAlert("Weak Passphrase", "Passphrase must be at least 8 characters.")
+        guard newPassphrase.count >= 8 else {
+            errorBanner = "Passphrase must be at least 8 characters."
             return
         }
-        guard pass == confirm else {
-            showAlert("Mismatch", "Passphrases do not match.")
+        guard newPassphrase == confirmPassphrase else {
+            errorBanner = "Passphrases do not match."
             return
         }
 
         let targetPath = URL(fileURLWithPath: folder).appendingPathComponent(name).path
-        let importFlag = importExistingCheckbox.state == .on
-
-        createButton.isEnabled = false
-        appendLog("Creating AES-256 APFS vault at \(targetPath).sparsebundle (\(size))...")
+        let pass = newPassphrase
+        isCreating = true
+        appendLog("Creating AES-256 APFS vault \(name).sparsebundle (\(newVaultSize))...")
 
         var args = [
             "\(repoRoot)/packages/vault/bin/dsh-vault.mjs",
             "init",
             targetPath,
-            "--size", size,
+            "--size", newVaultSize,
         ]
-        if importFlag { args.append("--import-existing") }
+        if importExistingDsh { args.append("--import-existing") }
 
         runNodeTask(args: args, extraEnv: ["DSH_VAULT_PASSPHRASE": pass]) { [weak self] code in
             guard let self = self else { return }
-            self.createButton.isEnabled = true
-            self.createPassField.stringValue = ""
-            self.createConfirmField.stringValue = ""
-
+            self.isCreating = false
+            self.newPassphrase = ""
+            self.confirmPassphrase = ""
             if code == 0 {
                 _ = self.store.addVault(targetPath)
-                self.refreshVaultList()
-                self.tabView.selectTabViewItem(at: 0)
-                self.appendLog("✅ Vault created successfully! Enter your passphrase on 'Unlock & Launch' to start.")
+                self.reloadVaults()
+                self.selectedTab = .unlock
+                self.appendLog("Created encrypted vault: \(name).sparsebundle")
             } else {
-                self.showAlert("Creation Failed", "Could not create vault (exit \(code)). See Activity Log below.")
+                self.errorBanner = "Vault creation failed (exit \(code)). Open log for details."
+                self.showLogDrawer = true
             }
         }
     }
 
-    @objc func unlockAndLaunch() {
-        guard activeLauncherProcess == nil else {
-            appendLog("A vault is already active.")
+    func unlockAndLaunch() {
+        errorBanner = nil
+        guard activeProcess == nil else { return }
+        guard !selectedVault.isEmpty else {
+            errorBanner = "Create or select a vault first."
             return
         }
-        guard let selected = vaultPopup.titleOfSelectedItem, selected.hasSuffix(".sparsebundle") else {
-            showAlert("No Vault Selected", "Create a new vault or click 'Add Existing…' first.")
-            return
-        }
-        let pass = unlockPassField.stringValue
-        guard !pass.isEmpty else {
-            showAlert("Passphrase Required", "Enter your vault passphrase to unlock.")
+        guard !unlockPassphrase.isEmpty else {
+            errorBanner = "Enter your vault passphrase."
             return
         }
 
-        let ramMB = ramLimitField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        let diskMB = diskLimitField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        let vaultName = URL(fileURLWithPath: selected).deletingPathExtension().lastPathComponent
+        let pass = unlockPassphrase
+        unlockPassphrase = ""
+        store.setLastSelected(selectedVault)
 
-        unlockPassField.stringValue = ""
+        let vaultName = URL(fileURLWithPath: selectedVault).deletingPathExtension().lastPathComponent
+        isLaunching = true
         activeVaultName = vaultName
-        updateMenuBarTitle()
-        appendLog("Unlocking \(vaultName) and starting DeepSeek Harness...")
+        onMenuStateChange?()
+        appendLog("Unlocking \(vaultName) & launching DeepSeek Harness...")
 
         var args = [
             "\(repoRoot)/packages/vault/bin/dsh-vault.mjs",
             "open",
-            selected,
-            "--no-menubar", // This app IS the menubar & sleep-lock owner!
-            "--max-mem-mb", ramMB.isEmpty ? "4096" : ramMB,
-            "--max-disk-write-mb", diskMB.isEmpty ? "2048" : diskMB,
+            selectedVault,
+            "--no-menubar",
+            "--max-mem-mb", ramLimitMB.isEmpty ? "4096" : ramLimitMB,
+            "--max-disk-write-mb", diskLimitMB.isEmpty ? "2048" : diskLimitMB,
         ]
-        if sidecarCheckbox.state == .off { args.append("--no-sidecar") }
-        if wrapShellCheckbox.state == .on { args.append("--wrap-shell") }
+        if !enableSidecar { args.append("--no-sidecar") }
+        if wrapShellWithRguard { args.append("--wrap-shell") }
 
         let proc = buildNodeProcess(args: args, extraEnv: ["DSH_VAULT_PASSPHRASE": pass])
         let pipe = Pipe()
@@ -506,106 +311,54 @@ final class DshVaultAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
             let data = fh.availableData
             if data.isEmpty { return }
             if let text = String(data: data, encoding: .utf8) {
-                DispatchQueue.main.async { self?.appendLog(text, raw: true) }
+                Task { @MainActor in
+                    self?.appendLog(text, raw: true)
+                }
             }
         }
 
         proc.terminationHandler = { [weak self] p in
             pipe.fileHandleForReading.readabilityHandler = nil
-            DispatchQueue.main.async {
+            Task { @MainActor in
                 guard let self = self else { return }
-                self.activeLauncherProcess = nil
+                self.activeProcess = nil
                 self.activeVaultName = nil
-                self.updateMenuBarTitle()
-                self.appendLog("🔒 Vault closed & locked (exit \(p.terminationStatus)).")
+                self.isLaunching = false
+                self.onMenuStateChange?()
+                if p.terminationStatus != 0 {
+                    self.errorBanner = "Vault closed with status \(p.terminationStatus). Check passphrase or log."
+                    self.showLogDrawer = true
+                }
+                self.appendLog("Vault locked & detached (exit \(p.terminationStatus)).")
             }
         }
 
         do {
             try proc.run()
-            activeLauncherProcess = proc
-            // Tuck manager window away after 2s so DeepSeek Harness comes cleanly to front
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
-                if self?.activeLauncherProcess != nil {
-                    self?.window.orderOut(nil)
+            activeProcess = proc
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { [weak self] in
+                guard let self = self else { return }
+                self.isLaunching = false
+                if self.activeProcess != nil {
+                    self.onHideWindow?()
                 }
             }
         } catch {
             activeVaultName = nil
-            updateMenuBarTitle()
-            showAlert("Launch Failed", error.localizedDescription)
+            isLaunching = false
+            onMenuStateChange?()
+            errorBanner = error.localizedDescription
         }
     }
 
-    @objc func lockActiveVault() {
-        guard let proc = activeLauncherProcess, proc.isRunning else {
-            appendLog("No active vault running.")
-            return
-        }
-        appendLog("🔒 Sending lock & unmount signal...")
+    func lockActiveVault() {
+        guard let proc = activeProcess, proc.isRunning else { return }
+        appendLog("Locking & unmounting active vault...")
         proc.terminate()
     }
 
-    @objc func runPrivacyAudit() {
-        auditButton.isEnabled = false
-        appendLog("Running live privacy & MCP audit against installed DeepSeek Harness...")
-        runNodeTask(args: ["\(repoRoot)/packages/upgrade-audit/src/audit-config.mjs"]) { [weak self] code in
-            self?.auditButton.isEnabled = true
-            self?.appendLog(code == 0 ? "✅ Privacy audit PASSED." : "❌ Privacy audit FAILED (exit \(code)).")
-        }
-    }
-
-    @objc func openDashboard() {
-        if let url = URL(string: sidecarUrl) {
-            NSWorkspace.shared.open(url)
-        }
-    }
-
-    @objc func showManagerWindow() {
-        window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
-    }
-
-    @objc func toggleAutoLockFromMenu() {
-        let next: NSControl.StateValue = (autoLockMenuItem.state == .on) ? .off : .on
-        autoLockMenuItem.state = next
-        autoLockCheckbox?.state = next
-    }
-
-    @objc func syncAutoLockFromCheckbox() {
-        autoLockMenuItem.state = autoLockCheckbox.state
-    }
-
-    @objc func quitApp() {
-        stopActiveVaultSync()
-        NSApp.terminate(nil)
-    }
-
-    // MARK: - Sleep & Screen-Lock Observers
-
-    func registerSleepAndLockObservers() {
-        NSWorkspace.shared.notificationCenter.addObserver(
-            self,
-            selector: #selector(handleSleepOrLock(_:)),
-            name: NSWorkspace.willSleepNotification,
-            object: nil
-        )
-        DistributedNotificationCenter.default().addObserver(
-            self,
-            selector: #selector(handleSleepOrLock(_:)),
-            name: NSNotification.Name("com.apple.screenIsLocked"),
-            object: nil
-        )
-    }
-
-    @objc func handleSleepOrLock(_ note: Notification) {
-        guard autoLockMenuItem.state == .on, activeLauncherProcess != nil else { return }
-        appendLog("System event (\(note.name.rawValue)) — auto-locking vault...")
-        lockActiveVault()
-    }
-
-    func stopActiveVaultSync() {
-        guard let proc = activeLauncherProcess, proc.isRunning else { return }
+    func stopSyncOnQuit() {
+        guard let proc = activeProcess, proc.isRunning else { return }
         proc.terminate()
         let deadline = Date().addingTimeInterval(5.0)
         while proc.isRunning && Date() < deadline {
@@ -613,7 +366,25 @@ final class DshVaultAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         }
     }
 
-    // MARK: - Subprocess Helpers
+    func runPrivacyAudit() {
+        errorBanner = nil
+        auditState = .running
+        appendLog("Running privacy & MCP audit on installed DeepSeek Harness...")
+        runNodeTask(args: ["\(repoRoot)/packages/upgrade-audit/src/audit-config.mjs"]) { [weak self] code in
+            guard let self = self else { return }
+            self.auditState = (code == 0) ? .passed : .failed
+            if code != 0 {
+                self.errorBanner = "Privacy audit detected an issue — inspect Activity Log."
+                self.showLogDrawer = true
+            }
+        }
+    }
+
+    func openDashboard() {
+        if let url = URL(string: sidecarUrl) {
+            NSWorkspace.shared.open(url)
+        }
+    }
 
     func buildNodeProcess(args: [String], extraEnv: [String: String] = [:]) -> Process {
         let nodeBin = resolveNodeBinary()
@@ -642,12 +413,12 @@ final class DshVaultAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
             let data = fh.availableData
             if data.isEmpty { return }
             if let text = String(data: data, encoding: .utf8) {
-                DispatchQueue.main.async { self?.appendLog(text, raw: true) }
+                Task { @MainActor in self?.appendLog(text, raw: true) }
             }
         }
         proc.terminationHandler = { p in
             pipe.fileHandleForReading.readabilityHandler = nil
-            DispatchQueue.main.async { completion(p.terminationStatus) }
+            Task { @MainActor in completion(p.terminationStatus) }
         }
         do {
             try proc.run()
@@ -658,12 +429,16 @@ final class DshVaultAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
     }
 
     func appendLog(_ text: String, raw: Bool = false) {
-        let line = raw ? text : "[\(Self.timeStr())] \(text)\n"
-        logView.textStorage?.append(NSAttributedString(string: line, attributes: [
-            .font: NSFont.monospacedSystemFont(ofSize: 11, weight: .regular),
-            .foregroundColor: NSColor.textColor,
-        ]))
-        logView.scrollToEndOfDocument(nil)
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
+        let stamp = Self.timeStr()
+        for l in lines {
+            let entry = raw ? l : "[\(stamp)] \(l)"
+            logLines.append(entry)
+            lastStatusLine = l
+        }
+        if logLines.count > 200 {
+            logLines = Array(logLines.suffix(200))
+        }
     }
 
     static func timeStr() -> String {
@@ -671,24 +446,691 @@ final class DshVaultAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         f.dateFormat = "HH:mm:ss"
         return f.string(from: Date())
     }
+}
 
-    func showAlert(_ title: String, _ message: String) {
-        let alert = NSAlert()
-        alert.messageText = title
-        alert.informativeText = message
-        alert.alertStyle = .warning
-        alert.runModal()
+// MARK: - Modern macOS SwiftUI Design System
+
+struct GlassCard<Content: View>: View {
+    let content: Content
+    init(@ViewBuilder content: () -> Content) { self.content = content() }
+
+    var body: some View {
+        content
+            .padding(14)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(.ultraThinMaterial)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.09), lineWidth: 1)
+                    )
+            )
     }
 }
 
-// Support --version flag for automated tests without opening UI
+struct AppLogoBadge: View {
+    var body: some View {
+        Group {
+            if let icon = NSApp.applicationIconImage {
+                Image(nsImage: icon)
+                    .resizable()
+                    .interpolation(.high)
+                    .frame(width: 40, height: 40)
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .shadow(color: Color.cyan.opacity(0.22), radius: 8, y: 2)
+            } else {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(LinearGradient(colors: [Color(red: 0.08, green: 0.14, blue: 0.28), Color(red: 0.04, green: 0.06, blue: 0.12)], startPoint: .topLeading, endPoint: .bottomTrailing))
+                    Image(systemName: "lock.shield.fill")
+                        .font(.system(size: 20, weight: .semibold))
+                        .foregroundStyle(LinearGradient(colors: [.cyan, .blue], startPoint: .top, endPoint: .bottom))
+                }
+                .frame(width: 40, height: 40)
+            }
+        }
+    }
+}
+
+struct VaultManagerView: View {
+    @ObservedObject var vm: VaultController
+
+    var body: some View {
+        VStack(spacing: 14) {
+            headerSection
+
+            if let err = vm.errorBanner {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    Text(err)
+                        .font(.system(size: 12))
+                        .lineLimit(2)
+                    Spacer()
+                    Button { vm.errorBanner = nil } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .bold))
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(RoundedRectangle(cornerRadius: 9).fill(Color.orange.opacity(0.14)))
+                .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Color.orange.opacity(0.35), lineWidth: 1))
+            }
+
+            if vm.selectedTab == .unlock {
+                unlockTab
+            } else {
+                createTab
+            }
+
+            footerLogSection
+        }
+        .padding(.horizontal, 20)
+        .padding(.top, 30)
+        .padding(.bottom, 16)
+        .frame(width: 500)
+        .background(
+            LinearGradient(
+                colors: [
+                    Color(red: 0.06, green: 0.08, blue: 0.13),
+                    Color(red: 0.04, green: 0.05, blue: 0.09),
+                ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            .ignoresSafeArea()
+        )
+        .preferredColorScheme(.dark)
+    }
+
+    // MARK: Header
+
+    var headerSection: some View {
+        HStack(spacing: 12) {
+            AppLogoBadge()
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 8) {
+                    Text("DSH Vault")
+                        .font(.system(size: 17, weight: .semibold, design: .rounded))
+                    statusPill
+                }
+                Text("Encrypted DeepSeek Harness · Zero Telemetry")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer()
+
+            Picker("", selection: $vm.selectedTab) {
+                ForEach(MainTab.allCases, id: \.self) { tab in
+                    Text(tab.rawValue).tag(tab)
+                }
+            }
+            .pickerStyle(.segmented)
+            .frame(width: 162)
+        }
+    }
+
+    var statusPill: some View {
+        let unlocked = vm.activeVaultName != nil
+        return HStack(spacing: 5) {
+            Circle()
+                .fill(unlocked ? Color.green : Color.secondary.opacity(0.7))
+                .frame(width: 6, height: 6)
+            Text(unlocked ? "Unlocked · \(vm.activeVaultName!)" : "Locked")
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(unlocked ? Color.green : Color.secondary)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .background(Capsule().fill((unlocked ? Color.green : Color.white).opacity(0.10)))
+    }
+
+    // MARK: Unlock Tab
+
+    var unlockTab: some View {
+        VStack(spacing: 12) {
+            GlassCard {
+                VStack(alignment: .leading, spacing: 12) {
+                    // Vault selector row
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Label("Encrypted Vault", systemImage: "externaldrive.badge.checkmark")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button { vm.addExistingVault() } label: {
+                                Label("Add Existing…", systemImage: "folder.badge.plus")
+                                    .font(.system(size: 11, weight: .medium))
+                            }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(.cyan)
+                        }
+
+                        if vm.vaults.isEmpty {
+                            HStack {
+                                Text("No vaults found yet.")
+                                    .font(.system(size: 12.5))
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Button("Create First Vault") { vm.selectedTab = .create }
+                                    .font(.system(size: 11.5, weight: .medium))
+                            }
+                            .padding(.vertical, 4)
+                        } else {
+                            Picker("", selection: $vm.selectedVault) {
+                                ForEach(vm.vaults, id: \.self) { path in
+                                    Text(URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent + "  —  " + abbreviatePath(path))
+                                        .tag(path)
+                                }
+                            }
+                            .labelsHidden()
+                            .frame(maxWidth: .infinity)
+                        }
+                    }
+
+                    Divider().opacity(0.25)
+
+                    // Passphrase input
+                    VStack(alignment: .leading, spacing: 6) {
+                        Label("Passphrase", systemImage: "key.fill")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+
+                        HStack(spacing: 8) {
+                            SecureField("Enter APFS vault passphrase", text: $vm.unlockPassphrase)
+                                .textFieldStyle(.plain)
+                                .font(.system(size: 13))
+                                .onSubmit { vm.unlockAndLaunch() }
+                                .disabled(vm.activeVaultName != nil)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(Color.black.opacity(0.32))
+                                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.white.opacity(0.12), lineWidth: 1))
+                        )
+                    }
+                }
+            }
+
+            // Protection & rguard card
+            GlassCard {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 12) {
+                        limitField(icon: "memorychip", label: "rguard RAM", unit: "MB", text: $vm.ramLimitMB)
+                        limitField(icon: "internaldrive", label: "Disk Write", unit: "MB", text: $vm.diskLimitMB)
+                    }
+
+                    Divider().opacity(0.22)
+
+                    Toggle(isOn: $vm.autoLockOnSleep) {
+                        Label("Auto-lock & unmount on Sleep or Screen Lock", systemImage: "moon.zzz.fill")
+                            .font(.system(size: 12))
+                    }
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+
+                    Toggle(isOn: $vm.enableSidecar) {
+                        Label("Start Sidecar (MCP · Wakeups · Driver↔Nav · Sessions)", systemImage: "sparkles")
+                            .font(.system(size: 12))
+                    }
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+
+                    Toggle(isOn: $vm.wrapShellWithRguard) {
+                        Label("Wrap default SHELL globally with rguard", systemImage: "terminal")
+                            .font(.system(size: 12))
+                    }
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                }
+            }
+
+            // Primary CTA & Secondary actions
+            HStack(spacing: 10) {
+                if vm.activeVaultName != nil {
+                    Button { vm.lockActiveVault() } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "lock.fill")
+                            Text("Lock & Unmount Now")
+                                .fontWeight(.semibold)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 10)
+                        .background(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(LinearGradient(colors: [Color.red.opacity(0.85), Color.orange.opacity(0.8)], startPoint: .leading, endPoint: .trailing))
+                        )
+                    }
+                    .buttonStyle(.plain)
+
+                    Button { vm.openDashboard() } label: {
+                        Label("Dashboard", systemImage: "rectangle.grid.2x2")
+                            .font(.system(size: 12, weight: .medium))
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            .background(RoundedRectangle(cornerRadius: 10).fill(Color.white.opacity(0.09)))
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    Button { vm.unlockAndLaunch() } label: {
+                        HStack(spacing: 7) {
+                            if vm.isLaunching {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Image(systemName: "lock.open.fill")
+                            }
+                            Text(vm.isLaunching ? "Unlocking..." : "Unlock & Launch DeepSeek Harness")
+                                .fontWeight(.semibold)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 10)
+                        .background(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(LinearGradient(
+                                    colors: [Color(red: 0.14, green: 0.56, blue: 0.98), Color(red: 0.08, green: 0.72, blue: 0.85)],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                ))
+                        )
+                        .shadow(color: Color.cyan.opacity(0.25), radius: 10, y: 3)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(vm.vaults.isEmpty || vm.isLaunching)
+                    .opacity(vm.vaults.isEmpty ? 0.45 : 1.0)
+                }
+
+                Button { vm.runPrivacyAudit() } label: {
+                    HStack(spacing: 5) {
+                        auditIcon
+                        Text("Audit")
+                            .font(.system(size: 12, weight: .medium))
+                    }
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 10)
+                    .background(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(Color.white.opacity(0.08))
+                            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.white.opacity(0.10), lineWidth: 1))
+                    )
+                }
+                .buttonStyle(.plain)
+                .disabled(vm.auditState == .running)
+            }
+        }
+    }
+
+    @ViewBuilder
+    var auditIcon: some View {
+        switch vm.auditState {
+        case .idle:
+            Image(systemName: "checkmark.shield").foregroundStyle(.cyan)
+        case .running:
+            ProgressView().controlSize(.mini)
+        case .passed:
+            Image(systemName: "checkmark.shield.fill").foregroundStyle(.green)
+        case .failed:
+            Image(systemName: "exclamationmark.shield.fill").foregroundStyle(.red)
+        }
+    }
+
+    func limitField(icon: String, label: String, unit: String, text: Binding<String>) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: icon)
+                .font(.system(size: 11.5))
+                .foregroundStyle(.cyan)
+            Text(label)
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+            Spacer()
+            TextField("", text: text)
+                .textFieldStyle(.plain)
+                .multilineTextAlignment(.trailing)
+                .font(.system(size: 12, design: .monospaced))
+                .frame(width: 54)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 4)
+                .background(RoundedRectangle(cornerRadius: 6).fill(Color.black.opacity(0.3)))
+            Text(unit)
+                .font(.system(size: 10.5))
+                .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color.white.opacity(0.04)))
+    }
+
+    // MARK: Create Vault Tab
+
+    var createTab: some View {
+        VStack(spacing: 12) {
+            GlassCard {
+                VStack(alignment: .leading, spacing: 11) {
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Vault Name").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+                            TextField("main", text: $vm.newVaultName)
+                                .textFieldStyle(.plain)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 7)
+                                .background(RoundedRectangle(cornerRadius: 8).fill(Color.black.opacity(0.32)))
+                        }
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Max Size").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+                            Picker("", selection: $vm.newVaultSize) {
+                                ForEach(["20g", "50g", "100g", "200g"], id: \.self) { Text($0).tag($0) }
+                            }
+                            .labelsHidden()
+                            .frame(width: 84)
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Destination Folder").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+                        HStack(spacing: 8) {
+                            TextField("", text: $vm.newVaultFolder)
+                                .textFieldStyle(.plain)
+                                .font(.system(size: 12, design: .monospaced))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 7)
+                                .background(RoundedRectangle(cornerRadius: 8).fill(Color.black.opacity(0.32)))
+                            Button("Choose…") { vm.pickCreateFolder() }
+                                .font(.system(size: 11.5, weight: .medium))
+                        }
+                    }
+
+                    Divider().opacity(0.22)
+
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Passphrase (8+ chars)").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+                            SecureField("Passphrase", text: $vm.newPassphrase)
+                                .textFieldStyle(.plain)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 7)
+                                .background(RoundedRectangle(cornerRadius: 8).fill(Color.black.opacity(0.32)))
+                        }
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("Confirm").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+                                Spacer()
+                                if !vm.confirmPassphrase.isEmpty {
+                                    Image(systemName: vm.newPassphrase == vm.confirmPassphrase ? "checkmark.circle.fill" : "xmark.circle.fill")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(vm.newPassphrase == vm.confirmPassphrase ? .green : .red)
+                                }
+                            }
+                            SecureField("Re-enter", text: $vm.confirmPassphrase)
+                                .textFieldStyle(.plain)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 7)
+                                .background(RoundedRectangle(cornerRadius: 8).fill(Color.black.opacity(0.32)))
+                        }
+                    }
+
+                    Toggle(isOn: $vm.importExistingDsh) {
+                        Label("Import Venice/provider profile & API keys from ~/.dsh", systemImage: "square.and.arrow.down")
+                            .font(.system(size: 12))
+                    }
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                }
+            }
+
+            Button { vm.createVault() } label: {
+                HStack(spacing: 7) {
+                    if vm.isCreating {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Image(systemName: "plus.circle.fill")
+                    }
+                    Text(vm.isCreating ? "Creating AES-256 Vault..." : "Create AES-256 Encrypted Vault")
+                        .fontWeight(.semibold)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 10)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(LinearGradient(
+                            colors: [Color(red: 0.14, green: 0.56, blue: 0.98), Color(red: 0.08, green: 0.72, blue: 0.85)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ))
+                )
+            }
+            .buttonStyle(.plain)
+            .disabled(vm.isCreating)
+        }
+    }
+
+    // MARK: Collapsible Activity Footer
+
+    var footerLogSection: some View {
+        VStack(spacing: 6) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    vm.showLogDrawer.toggle()
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: vm.showLogDrawer ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    Text(vm.lastStatusLine)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer()
+                    Text(vm.showLogDrawer ? "Hide Log" : "Activity Log")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(.cyan.opacity(0.85))
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(RoundedRectangle(cornerRadius: 8).fill(Color.white.opacity(0.04)))
+            }
+            .buttonStyle(.plain)
+
+            if vm.showLogDrawer {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 2) {
+                        ForEach(Array(vm.logLines.enumerated()), id: \.offset) { _, line in
+                            Text(line)
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(.white.opacity(0.82))
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                    .padding(8)
+                }
+                .frame(height: 118)
+                .background(
+                    RoundedRectangle(cornerRadius: 8)
+                        .fill(Color.black.opacity(0.42))
+                        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.white.opacity(0.08), lineWidth: 1))
+                )
+            }
+        }
+    }
+
+    func abbreviatePath(_ p: String) -> String {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        return p.hasPrefix(home) ? "~" + p.dropFirst(home.count) : p
+    }
+}
+
+// MARK: - AppDelegate (Window + Single-Icon Menu Bar + Sleep/Screen-Lock Auto-Lock)
+
+@MainActor
+final class DshVaultAppDelegate: NSObject, NSApplicationDelegate {
+    let vm = VaultController()
+    var window: NSWindow!
+    var statusItem: NSStatusItem!
+    var statusHeaderItem: NSMenuItem!
+    var autoLockMenuItem: NSMenuItem!
+    var lockMenuItem: NSMenuItem!
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        setupMenuBar()
+        setupWindow()
+        registerSleepAndLockObservers()
+
+        vm.onMenuStateChange = { [weak self] in self?.syncMenuBar() }
+        vm.onHideWindow = { [weak self] in self?.window.orderOut(nil) }
+        syncMenuBar()
+
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showManagerWindow()
+        return true
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        vm.stopSyncOnQuit()
+    }
+
+    func setupWindow() {
+        let hosting = NSHostingView(rootView: VaultManagerView(vm: vm))
+        window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 500, height: 470),
+            styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "DSH Vault"
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.isMovableByWindowBackground = true
+        window.backgroundColor = NSColor(red: 0.05, green: 0.06, blue: 0.10, alpha: 1.0)
+        window.contentView = hosting
+        window.isReleasedWhenClosed = false
+        window.center()
+    }
+
+    func setupMenuBar() {
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        if let btn = statusItem.button {
+            btn.title = ""
+            btn.image = makeVaultMenubarIcon(unlocked: false)
+            btn.imagePosition = .imageOnly
+            btn.toolTip = "DSH Vault — All Vaults Locked"
+        }
+
+        let menu = NSMenu()
+        statusHeaderItem = NSMenuItem(title: "DSH Vault · Locked", action: nil, keyEquivalent: "")
+        statusHeaderItem.isEnabled = false
+        menu.addItem(statusHeaderItem)
+        menu.addItem(NSMenuItem.separator())
+
+        let showItem = NSMenuItem(title: "Open DSH Vault Manager", action: #selector(showManagerWindow), keyEquivalent: "m")
+        showItem.target = self
+        menu.addItem(showItem)
+
+        let dashItem = NSMenuItem(title: "Open Sidecar Dashboard", action: #selector(openDashboard), keyEquivalent: "d")
+        dashItem.target = self
+        menu.addItem(dashItem)
+
+        let auditItem = NSMenuItem(title: "Run Privacy Audit", action: #selector(runAuditFromMenu), keyEquivalent: "")
+        auditItem.target = self
+        menu.addItem(auditItem)
+
+        autoLockMenuItem = NSMenuItem(title: "Auto-Lock on Sleep / Screen Lock", action: #selector(toggleAutoLock), keyEquivalent: "")
+        autoLockMenuItem.target = self
+        autoLockMenuItem.state = .on
+        menu.addItem(autoLockMenuItem)
+
+        menu.addItem(NSMenuItem.separator())
+
+        lockMenuItem = NSMenuItem(title: "Lock & Unmount Vault Now", action: #selector(lockNow), keyEquivalent: "l")
+        lockMenuItem.target = self
+        lockMenuItem.isEnabled = false
+        menu.addItem(lockMenuItem)
+
+        let quitItem = NSMenuItem(title: "Quit DSH Vault", action: #selector(quitApp), keyEquivalent: "q")
+        quitItem.target = self
+        menu.addItem(quitItem)
+
+        statusItem.menu = menu
+    }
+
+    func syncMenuBar() {
+        let unlocked = vm.activeVaultName != nil
+        if let btn = statusItem.button {
+            btn.title = ""
+            btn.image = makeVaultMenubarIcon(unlocked: unlocked)
+            btn.toolTip = unlocked ? "DSH Vault — Unlocked: \(vm.activeVaultName!)" : "DSH Vault — All Vaults Locked"
+        }
+        statusHeaderItem?.title = unlocked ? "DSH Vault · Unlocked (\(vm.activeVaultName!))" : "DSH Vault · All Vaults Locked"
+        lockMenuItem?.isEnabled = unlocked
+        autoLockMenuItem?.state = vm.autoLockOnSleep ? .on : .off
+    }
+
+    func registerSleepAndLockObservers() {
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self,
+            selector: #selector(handleSleepOrLock(_:)),
+            name: NSWorkspace.willSleepNotification,
+            object: nil
+        )
+        DistributedNotificationCenter.default().addObserver(
+            self,
+            selector: #selector(handleSleepOrLock(_:)),
+            name: NSNotification.Name("com.apple.screenIsLocked"),
+            object: nil
+        )
+    }
+
+    @objc func handleSleepOrLock(_ note: Notification) {
+        guard vm.autoLockOnSleep, vm.activeVaultName != nil else { return }
+        vm.appendLog("System event (\(note.name.rawValue)) — auto-locking vault...")
+        vm.lockActiveVault()
+    }
+
+    @objc func showManagerWindow() {
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    @objc func openDashboard() { vm.openDashboard() }
+
+    @objc func runAuditFromMenu() {
+        showManagerWindow()
+        vm.runPrivacyAudit()
+    }
+
+    @objc func toggleAutoLock() {
+        vm.autoLockOnSleep.toggle()
+        syncMenuBar()
+    }
+
+    @objc func lockNow() { vm.lockActiveVault() }
+
+    @objc func quitApp() {
+        vm.stopSyncOnQuit()
+        NSApp.terminate(nil)
+    }
+}
+
 if CommandLine.arguments.contains("--version") {
-    print("DSH Vault GUI 0.3.0")
+    print("DSH Vault GUI 0.4.0")
     exit(0)
 }
 
-let app = NSApplication.shared
-app.setActivationPolicy(.regular)
-let delegate = DshVaultAppDelegate()
-app.delegate = delegate
-app.run()
+MainActor.assumeIsolated {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.regular)
+    let delegate = DshVaultAppDelegate()
+    app.delegate = delegate
+    app.run()
+}
