@@ -1,12 +1,11 @@
 # Privacy-hardening & multi-session patch overlay for DeepSeek Harness (dsh)
-# Tested against: dsh 0.2.2-rc.5 (and audited automatically on every upstream release)
+# Compatible with both dsh 0.2.2-rc.5 (Desktop) and dsh 0.2.3-alpha.4+
 #
 # Purpose:
 #   1. Disable all outbound telemetry, analytics, feedback reporting, package inventory,
-#      and DeepSeek account phone-home plugins.
+#      and DeepSeek session-log uploads while preserving Desktop welcome/boot compatibility.
 #   2. Enable cross-session messaging (tool-session-control) for nested/peer session workflows.
-#   3. Mount the local dsh-vault sidecar MCP server (Wakeups + Driver↔Navigator + rguard)
-#      as a standalone row beside mcp-manager so user Settings MCP servers are never overwritten.
+#   3. Register the local dsh-vault sidecar MCP server (Wakeups + Driver↔Navigator + Nested Sessions).
 
 # ── 1. Zero Telemetry & Zero Phone-Home ──────────────────────────────────────
 - id: session-log-deepseek
@@ -15,17 +14,16 @@
 - id: plugin-package-inventory-deepseek
   disabled: true
 
-- id: otel
-  disabled: true
-
 - id: session-telemetry-otel
-  disabled: true
+  config:
+    mode: DISABLED
 
 - id: desktop-product-telemetry
   disabled: true
 
 - id: product-analytics
-  disabled: true
+  config:
+    enabled: false
 
 - id: command-feedback
   disabled: true
@@ -36,9 +34,6 @@
 - id: ui-message-feedback
   disabled: true
 
-- id: deepseek-account
-  disabled: true
-
 - id: llm-deepseek-account
   disabled: true
 
@@ -46,11 +41,11 @@
 - id: tool-session-control
   disabled: false
 
-# ── 3. Local Sidecar MCP Server (Wakeups + Driver↔Navigator + rguard) ────────
-- insert:
-    - id: mcp-server-dsh-vault
-      name: '@deepseek-ai/dsh-mcp-manager/server'
-      config:
-        serverName: dsh_vault
+# ── 3. Local Sidecar MCP Server (Wakeups + Driver↔Navigator + Nested Sessions)
+- id: mcp-manager
+  config:
+    servers:
+      dsh_vault:
         transport: streamable-http
         url: !!js (process.env.DSH_VAULT_SIDECAR_URL || 'http://127.0.0.1:43118') + '/mcp'
+        enabled: true

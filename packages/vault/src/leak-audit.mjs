@@ -52,6 +52,7 @@ export function snapshotLeakSurfaces() {
     path.join(home, '.dsh'),
     path.join(home, 'Library', 'Application Support', '@deepseek-ai'),
     path.join(home, 'Library', 'Logs', '@deepseek-ai'),
+    path.join(home, 'Library', 'Logs', 'DeepSeek Harness'),
     path.join(home, 'Library', 'Caches', '@deepseek-ai'),
   ];
   const map = new Map();

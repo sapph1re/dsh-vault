@@ -21,8 +21,11 @@ const RGUARD_BIN = path.join(REPO_ROOT, 'bin', 'rguard');
 const MENUBAR_BIN = path.join(REPO_ROOT, 'bin', 'dsh-vault-menubar');
 const SIDECAR_ENTRY = path.join(REPO_ROOT, 'packages', 'sidecar', 'src', 'index.mjs');
 
+const OVERLAY_MARKER = '# ── dsh-vault enforced privacy hardening overlay ──';
+
 function installPrivacyProfile(dshHome, { importFromDefaultHome = false, sidecarUrl = 'http://127.0.0.1:43118' } = {}) {
   const basePatch = fs.readFileSync(PRIVACY_PATCH_PATH, 'utf8');
+  const overlayBlock = `${OVERLAY_MARKER}\n${basePatch}\n# Sidecar dashboard URL (open in Right Sidebar -> Browser tab): ${sidecarUrl}\n`;
   const profiles = ['desktop', 'web'];
 
   for (const profile of profiles) {
@@ -58,15 +61,27 @@ function installPrivacyProfile(dshHome, { importFromDefaultHome = false, sidecar
 
     const patchPath = path.join(profileDir, 'cordis.patch.yml');
     if (!fs.existsSync(patchPath)) {
-      let content = basePatch;
+      let content = overlayBlock;
       const existingPatch = path.join(os.homedir(), '.dsh', 'profiles', profile, 'cordis.patch.yml');
       if (importFromDefaultHome && fs.existsSync(existingPatch)) {
-        const userPatch = fs.readFileSync(existingPatch, 'utf8');
-        content = `${userPatch}\n\n# ── dsh-vault enforced privacy hardening overlay ──\n${basePatch}`;
+        const userPatch = fs.readFileSync(existingPatch, 'utf8').trimEnd();
+        content = `${userPatch}\n\n${overlayBlock}`;
       }
-      // Append sidecar MCP hint comment
-      content += `\n# Sidecar dashboard URL (open in Right Sidebar -> Browser tab): ${sidecarUrl}\n`;
       fs.writeFileSync(patchPath, content, { mode: 0o600 });
+    } else {
+      // Keep the dsh-vault overlay section up-to-date across existing vaults while preserving user settings above it
+      const existing = fs.readFileSync(patchPath, 'utf8');
+      const markerIdx = existing.indexOf(OVERLAY_MARKER);
+      if (markerIdx !== -1) {
+        const prefix = existing.slice(0, markerIdx).trimEnd();
+        const updated = prefix ? `${prefix}\n\n${overlayBlock}` : overlayBlock;
+        if (updated !== existing) {
+          fs.writeFileSync(patchPath, updated, { mode: 0o600 });
+        }
+      } else if (existing.includes('@deepseek-ai/dsh-mcp-manager/server') || existing.includes('- id: deepseek-account\n  disabled: true')) {
+        // Auto-migrate v0.1/v0.2 vault created before the overlay marker
+        fs.writeFileSync(patchPath, overlayBlock, { mode: 0o600 });
+      }
     }
   }
 
@@ -261,7 +276,7 @@ export async function openVault({
   } else {
     dshProc = spawn(
       dsh.cliBin,
-      ['--profile', 'web', '--patch', PRIVACY_PATCH_PATH, 'web'],
+      ['--profile', 'web', '--patch', PRIVACY_PATCH_PATH],
       { env: childEnv, stdio: 'inherit', cwd: layout.workspace }
     );
   }

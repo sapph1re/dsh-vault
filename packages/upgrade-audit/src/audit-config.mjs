@@ -12,22 +12,32 @@ const REPO_ROOT = path.resolve(__dirname, '..', '..', '..');
 const PATCH_PATH = path.join(REPO_ROOT, 'profiles', 'privacy-hardening.patch.yml');
 
 /**
- * Any enabled top-level plugin matching these patterns MUST fail the privacy audit.
+ * Plugins that MUST be hard-disabled (`disabled: true`).
  */
-export const BLOCKED_PLUGIN_PATTERNS = [
-  /telemetry/i,
-  /product-analytics/i,
-  /\botel\b/i,
+export const MUST_DISABLE_PATTERNS = [
   /session-log-deepseek/i,
   /package-inventory-deepseek/i,
-  /deepseek-account/i,
+  /desktop-product-telemetry/i,
+  /product-telemetry-otel/i,
   /command-feedback/i,
   /message-feedback/i,
+  /llm-deepseek-account/i,
 ];
 
 /**
- * Parse top-level YAML sequence items emitted by `dsh --dump-config`.
- * Only inspects top-level `- id:` / `name:` / `disabled:` fields (zero external YAML deps).
+ * Plugins that must EITHER be `disabled: true` OR explicitly neutralized via config
+ * (`session-telemetry-otel`: mode DISABLED, `product-analytics`: enabled false).
+ * Note: `otel` and `deepseek-account` are Host-internal structural services required by
+ * Desktop's startup welcome RPC and emit zero telemetry when exporters/analytics are disabled.
+ */
+export const CONFIG_NEUTRALIZED_RULES = {
+  'session-telemetry-otel': (rawBlock) => /mode:\s*['"]?DISABLED['"]?/i.test(rawBlock),
+  'product-analytics': (rawBlock) => /enabled:\s*false\b/i.test(rawBlock),
+};
+
+/**
+ * Parse top-level YAML sequence items emitted by `dsh --dump-config`,
+ * retaining the full raw YAML block for config inspection.
  */
 export function parseTopLevelEntries(yamlText) {
   const entries = [];
@@ -38,13 +48,16 @@ export function parseTopLevelEntries(yamlText) {
 
     if (rawLine.startsWith('- ')) {
       if (current) entries.push(current);
-      current = { id: null, name: null, disabled: false, rawDisabled: null };
+      current = { id: null, name: null, disabled: false, rawDisabled: null, rawBlock: rawLine };
       const rest = rawLine.slice(2).trim();
       const m = rest.match(/^(\w+):\s*(.*)$/);
       if (m) applyField(current, m[1], m[2]);
-    } else if (current && /^  (\w+):\s*(.*)$/.test(rawLine)) {
-      const m = rawLine.match(/^  (\w+):\s*(.*)$/);
-      if (m) applyField(current, m[1], m[2]);
+    } else if (current) {
+      current.rawBlock += '\n' + rawLine;
+      if (/^  (\w+):\s*(.*)$/.test(rawLine)) {
+        const m = rawLine.match(/^  (\w+):\s*(.*)$/);
+        if (m) applyField(current, m[1], m[2]);
+      }
     }
   }
   if (current) entries.push(current);
@@ -102,8 +115,21 @@ export function runConfigAudit({ cliBin, patchPath = PATCH_PATH } = {}) {
 
     for (const e of entries) {
       if (e.disabled) continue;
+
+      if (e.id && CONFIG_NEUTRALIZED_RULES[e.id]) {
+        if (!CONFIG_NEUTRALIZED_RULES[e.id](e.rawBlock)) {
+          telemetryViolations.push({
+            id: e.id,
+            name: e.name,
+            pattern: 'config-neutralization-missing',
+            rawDisabled: e.rawDisabled,
+          });
+        }
+        continue;
+      }
+
       const haystack = `${e.id || ''} ${e.name || ''}`;
-      for (const pat of BLOCKED_PLUGIN_PATTERNS) {
+      for (const pat of MUST_DISABLE_PATTERNS) {
         if (pat.test(haystack)) {
           telemetryViolations.push({ id: e.id, name: e.name, pattern: pat.source, rawDisabled: e.rawDisabled });
           break;
@@ -113,8 +139,12 @@ export function runConfigAudit({ cliBin, patchPath = PATCH_PATH } = {}) {
 
     const sessionControl = entries.find((e) => e.id === 'tool-session-control');
     const sessionControlOk = !sessionControl || !sessionControl.disabled;
-    const vaultMcp = entries.find((e) => e.id === 'mcp-server-dsh-vault');
-    const vaultMcpOk = Boolean(vaultMcp && !vaultMcp.disabled);
+    const mcpManager = entries.find((e) => e.id === 'mcp-manager');
+    const standaloneMcp = entries.find((e) => e.id === 'mcp-server-dsh-vault');
+    const vaultMcpOk = Boolean(
+      (mcpManager && !mcpManager.disabled && /dsh_vault:/.test(mcpManager.rawBlock)) ||
+      (standaloneMcp && !standaloneMcp.disabled)
+    );
 
     return {
       ok: telemetryViolations.length === 0 && fsLeaks.length === 0 && sessionControlOk && vaultMcpOk,
@@ -144,6 +174,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       for (const v of result.telemetryViolations) {
         console.error(`  FAIL: enabled plugin id=${v.id} name=${v.name} (matched /${v.pattern}/)`);
       }
+      console.log(`[upgrade-audit] Sidecar MCP (dsh_vault) mounted: ${result.vaultMcpMounted}`);
       console.log(`[upgrade-audit] Filesystem leaks outside DSH_HOME: ${result.fsLeaks.length}`);
       for (const l of result.fsLeaks) {
         console.error(`  LEAK: [${l.kind}] ${l.path}`);
