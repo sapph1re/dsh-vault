@@ -1,0 +1,19 @@
+# macOS
+.DS_Store
+*.sparsebundle/
+*.dmg
+
+# Build artifacts
+/bin/
+packages/rguard/rguard
+packages/rguard/.build/
+dist/
+node_modules/
+
+# Runtime / test state
+.test-tmp/
+*.log
+*.sqlite*
+*.db
+.env
+.env.*

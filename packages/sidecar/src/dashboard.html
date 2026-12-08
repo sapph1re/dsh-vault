@@ -1,0 +1,354 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>dsh-vault Sidecar</title>
+  <style>
+    :root {
+      --bg: #0f1117;
+      --card: #171a23;
+      --border: #262b38;
+      --text: #e6e9f2;
+      --muted: #8b93a7;
+      --accent: #5b8cff;
+      --ok: #34d399;
+      --warn: #fbbf24;
+      --danger: #f87171;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 12px;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
+      font-size: 13px;
+      background: var(--bg);
+      color: var(--text);
+    }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 12px;
+      padding-bottom: 8px;
+      border-bottom: 1px solid var(--border);
+    }
+    .brand { font-weight: 600; font-size: 14px; display: flex; gap: 6px; align-items: center; }
+    .pill {
+      font-size: 11px; padding: 2px 8px; border-radius: 999px;
+      background: #1f2738; color: var(--accent); border: 1px solid var(--border);
+    }
+    .pill.ok { color: var(--ok); }
+    .pill.warn { color: var(--warn); }
+    .pill.danger { color: var(--danger); }
+    .tabs { display: flex; gap: 6px; margin-bottom: 12px; }
+    .tab {
+      flex: 1; text-align: center; padding: 6px 8px; border-radius: 6px;
+      border: 1px solid var(--border); background: var(--card); color: var(--muted);
+      cursor: pointer; font-weight: 500;
+    }
+    .tab.active { color: var(--text); border-color: var(--accent); background: #1c2336; }
+    .card {
+      background: var(--card); border: 1px solid var(--border);
+      border-radius: 8px; padding: 10px 12px; margin-bottom: 10px;
+    }
+    h3 { margin: 0 0 8px; font-size: 12px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
+    .roles { display: flex; gap: 8px; align-items: center; justify-content: space-between; margin: 8px 0; }
+    .role-box { flex: 1; background: #11141c; border: 1px solid var(--border); border-radius: 6px; padding: 8px; }
+    .role-label { font-size: 10px; color: var(--muted); text-transform: uppercase; }
+    .role-model { font-weight: 600; margin-top: 2px; }
+    button {
+      background: var(--accent); color: #fff; border: none; border-radius: 6px;
+      padding: 6px 10px; font-size: 12px; font-weight: 500; cursor: pointer;
+    }
+    button.secondary { background: #232838; color: var(--text); border: 1px solid var(--border); }
+    button.danger { background: #7f1d1d; }
+    .list-item {
+      padding: 7px 0; border-bottom: 1px solid var(--border);
+      display: flex; justify-content: space-between; gap: 8px; align-items: flex-start;
+    }
+    .list-item:last-child { border-bottom: none; }
+    .muted { color: var(--muted); font-size: 12px; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">dsh-vault <span class="pill ok" id="conn">LIVE</span></div>
+    <span class="pill" id="nav-badge">Nav: manual</span>
+  </header>
+
+  <div class="tabs">
+    <div class="tab active" data-tab="copilot">Driver ↔ Nav</div>
+    <div class="tab" data-tab="sessions">Sessions</div>
+    <div class="tab" data-tab="resources">rguard</div>
+    <div class="tab" data-tab="wakeups">Wakeups</div>
+  </div>
+
+  <section id="tab-copilot">
+    <div class="card" id="charter-card">
+      <h3>Active Task Charter</h3>
+      <div id="charter-body" class="muted">No active Task Charter yet. Agents create one via MCP <code>charter_create</code>.</div>
+    </div>
+    <div class="card">
+      <h3>Pending Pre-Action Gates</h3>
+      <div id="gates-list" class="muted">None</div>
+    </div>
+    <div class="card">
+      <h3>Navigator Verdicts</h3>
+      <div id="verdicts-list" class="muted">No verdicts recorded yet.</div>
+    </div>
+  </section>
+
+  <section id="tab-sessions" class="hidden">
+    <div class="card">
+      <h3>Nested Session Tree</h3>
+      <div style="display:flex;gap:6px;margin-bottom:8px;">
+        <input id="new-sess-title" placeholder="New root/child session title..." style="flex:1;background:#11141c;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 8px;font-size:12px;" />
+        <button onclick="spawnSessionUI(null)">+ Root</button>
+      </div>
+      <div id="sessions-tree" class="muted">No nested sessions yet. Agents can spawn them via MCP <code>session_spawn_nested</code>.</div>
+    </div>
+    <div class="card">
+      <h3>Recent Inter-Session Messages</h3>
+      <div id="sessions-msgs" class="muted">No messages yet.</div>
+    </div>
+  </section>
+
+  <section id="tab-resources" class="hidden">
+    <div class="card">
+      <h3>Live Process Tree Samples</h3>
+      <div id="rguard-samples" class="muted">No active guarded commands yet.</div>
+    </div>
+    <div class="card">
+      <h3>Resource Guard Kills</h3>
+      <div id="rguard-kills" class="muted">0 kills — host clean.</div>
+    </div>
+  </section>
+
+  <section id="tab-wakeups" class="hidden">
+    <div class="card">
+      <h3>Durable Wakeup Queue</h3>
+      <div id="wakeups-list" class="muted">No scheduled wakeups.</div>
+    </div>
+  </section>
+
+  <script>
+    const tabs = document.querySelectorAll('.tab');
+    tabs.forEach((t) => t.addEventListener('click', () => {
+      tabs.forEach((x) => x.classList.remove('active'));
+      t.classList.add('active');
+      ['copilot', 'sessions', 'resources', 'wakeups'].forEach((id) => {
+        document.getElementById('tab-' + id).classList.toggle('hidden', id !== t.dataset.tab);
+      });
+    }));
+
+    function esc(s) {
+      return String(s ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+
+    async function swapRoles() {
+      await fetch('/api/copilot/swap', { method: 'POST' });
+      refresh();
+    }
+
+    async function spawnSessionUI(parentId) {
+      const inp = document.getElementById('new-sess-title');
+      const title = (inp && inp.value.trim()) || prompt(parentId ? 'Child session title:' : 'Root session title:');
+      if (!title) return;
+      if (inp) inp.value = '';
+      await fetch('/api/sessions/spawn', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ parentId, title, goal: title }),
+      });
+      refresh();
+    }
+
+    function renderSessionNode(node) {
+      const indent = node.depth * 14;
+      const badgeClass = node.status === 'done' ? 'ok' : (node.status === 'blocked' || node.status === 'failed') ? 'danger' : 'warn';
+      const childrenHtml = (node.children || []).map(renderSessionNode).join('');
+      return `
+        <div class="list-item" style="padding-left:${indent}px;">
+          <div>
+            <span class="pill ${badgeClass}">${esc(node.status)}</span>
+            <strong>${esc(node.title)}</strong>
+            <span class="mono muted">(${esc(node.id)} · ${esc(node.model)})</span>
+            ${node.summary ? `<div class="muted" style="margin-top:2px;">${esc(node.summary)}</div>` : ''}
+          </div>
+          <button class="secondary" onclick="spawnSessionUI('${esc(node.id)}')">+ Child</button>
+        </div>
+        ${childrenHtml}
+      `;
+    }
+
+    async function askNavigatorNow() {
+      const btn = document.getElementById('ask-nav-btn');
+      if (btn) { btn.disabled = true; btn.textContent = 'Reviewing...'; }
+      try {
+        await fetch('/api/copilot/review', { method: 'POST' });
+      } finally {
+        refresh();
+      }
+    }
+
+    async function resolveGate(gateId, decision) {
+      await fetch('/api/copilot/verdict', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ gateId, decision, note: 'Resolved from sidecar dashboard' }),
+      });
+      refresh();
+    }
+
+    async function refresh() {
+      const res = await fetch('/api/state');
+      const state = await res.json();
+
+      // Navigator LLM status pill
+      const navPill = document.getElementById('nav-badge');
+      if (state.navigator && state.navigator.configured) {
+        navPill.textContent = 'Nav: ' + state.navigator.model;
+        navPill.className = 'pill ok';
+      } else {
+        navPill.textContent = 'Nav: manual';
+        navPill.className = 'pill';
+      }
+
+      // Charter
+      const c = state.copilot.activeCharter;
+      const cBody = document.getElementById('charter-body');
+      if (!c) {
+        cBody.innerHTML = '<div class="muted">No active Task Charter yet. Agents create one via MCP <code>charter_create</code>.</div>';
+      } else {
+        const criteriaHtml = c.acceptanceCriteria.map((ac) =>
+          `<div class="list-item"><span>${ac.verified ? '✅' : '⬜'} ${esc(ac.text)}</span></div>`
+        ).join('');
+        cBody.innerHTML = `
+          <div style="font-weight:600;margin-bottom:4px;">${esc(c.title)}</div>
+          <div class="muted" style="margin-bottom:8px;">${esc(c.goal)}</div>
+          <div class="roles">
+            <div class="role-box"><div class="role-label">Driver</div><div class="role-model">${esc(c.driverModel)}</div></div>
+            <button onclick="swapRoles()">⇄ Swap</button>
+            <div class="role-box"><div class="role-label">Navigator</div><div class="role-model">${esc(c.navigatorModel)}</div></div>
+          </div>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+            <span class="muted">Steps: ${c.stepsSinceLastReview}/${c.cadenceSteps} · Swaps: ${c.swapCount} · Errors: ${c.consecutiveErrors}</span>
+            <button id="ask-nav-btn" class="secondary" onclick="askNavigatorNow()">Ask Navigator Now</button>
+          </div>
+          ${criteriaHtml}
+        `;
+      }
+
+      // Gates
+      const gatesEl = document.getElementById('gates-list');
+      if (!state.copilot.pendingGates.length) {
+        gatesEl.innerHTML = '<div class="muted">No pending irreversible actions.</div>';
+      } else {
+        gatesEl.innerHTML = state.copilot.pendingGates.map((g) => `
+          <div class="list-item">
+            <div>
+              <div><strong>${esc(g.action)}</strong> → <span class="mono">${esc(g.target)}</span></div>
+              <div class="muted">${esc(g.payloadPreview)}</div>
+            </div>
+            <div style="display:flex;gap:4px;">
+              <button onclick="resolveGate('${esc(g.id)}','approve_continue')">Allow</button>
+              <button class="danger" onclick="resolveGate('${esc(g.id)}','steer')">Block</button>
+            </div>
+          </div>
+        `).join('');
+      }
+
+      // Verdicts
+      const vEl = document.getElementById('verdicts-list');
+      if (!state.copilot.recentVerdicts.length) {
+        vEl.innerHTML = '<div class="muted">No verdicts yet.</div>';
+      } else {
+        vEl.innerHTML = state.copilot.recentVerdicts.slice(0, 12).map((v) => `
+          <div class="list-item">
+            <div>
+              <span class="pill ${v.decision === 'approve_continue' ? 'ok' : v.decision === 'swap_roles' ? 'warn' : 'danger'}">${esc(v.decision)}</span>
+              <span class="muted"> by ${esc(v.byNavigator)}</span>
+              <div style="margin-top:4px;">${esc(v.note || '(silent pass)')}</div>
+            </div>
+          </div>
+        `).join('');
+      }
+
+      // Nested Sessions Tree
+      const stEl = document.getElementById('sessions-tree');
+      if (!state.sessions || !state.sessions.tree.length) {
+        stEl.innerHTML = '<div class="muted">No nested sessions yet.</div>';
+      } else {
+        stEl.innerHTML = state.sessions.tree.map(renderSessionNode).join('');
+      }
+      const smEl = document.getElementById('sessions-msgs');
+      if (!state.sessions || !state.sessions.recentMessages.length) {
+        smEl.innerHTML = '<div class="muted">No messages yet.</div>';
+      } else {
+        smEl.innerHTML = state.sessions.recentMessages.slice(0, 12).map((m) => `
+          <div class="list-item">
+            <div>
+              <span class="mono">${esc(m.fromSessionId)} → ${esc(m.toPathName)}</span>
+              <div>${esc(m.message)}</div>
+            </div>
+          </div>
+        `).join('');
+      }
+
+      // Resources
+      const sEl = document.getElementById('rguard-samples');
+      if (!state.rguard.samples.length) {
+        sEl.innerHTML = '<div class="muted">No recent guarded command samples.</div>';
+      } else {
+        sEl.innerHTML = state.rguard.samples.slice(0, 8).map((s) => `
+          <div class="list-item">
+            <div>
+              <div class="mono">${esc(s.command)}</div>
+              <div class="muted">RAM: ${s.mem_mb} MB (peak ${s.peak_mem_mb} MB) · Disk: ${s.disk_write_mb} MB · Procs: ${s.proc_count}</div>
+            </div>
+          </div>
+        `).join('');
+      }
+      const kEl = document.getElementById('rguard-kills');
+      if (!state.rguard.kills.length) {
+        kEl.innerHTML = '<div class="muted">0 kills — host clean.</div>';
+      } else {
+        kEl.innerHTML = state.rguard.kills.slice(0, 8).map((k) => `
+          <div class="list-item">
+            <div>
+              <span class="pill danger">${esc(k.reason)}</span>
+              <div class="mono" style="margin-top:4px;">${esc(k.offender)}</div>
+              <div class="muted">${esc(k.command)}</div>
+            </div>
+          </div>
+        `).join('');
+      }
+
+      // Wakeups
+      const wEl = document.getElementById('wakeups-list');
+      if (!state.wakeups.length) {
+        wEl.innerHTML = '<div class="muted">No scheduled wakeups.</div>';
+      } else {
+        wEl.innerHTML = state.wakeups.slice(0, 15).map((w) => `
+          <div class="list-item">
+            <div>
+              <span class="pill ${w.status === 'fired' ? 'ok' : 'warn'}">${esc(w.status)}</span>
+              <strong>${esc(w.kind)}</strong> · ${esc(w.label)}
+              <div class="muted">${esc(w.fireAt || w.watchPath || ('pid ' + w.pid) || '')}</div>
+            </div>
+          </div>
+        `).join('');
+      }
+    }
+
+    const es = new EventSource('/api/events');
+    es.onmessage = () => refresh();
+    es.onerror = () => { document.getElementById('conn').textContent = 'RECONNECT'; };
+    es.onopen = () => { document.getElementById('conn').textContent = 'LIVE'; };
+    refresh();
+  </script>
+</body>
+</html>

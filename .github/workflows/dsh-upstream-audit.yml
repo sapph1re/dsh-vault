@@ -1,0 +1,100 @@
+name: Upstream DeepSeek Harness Telemetry & Compatibility Audit
+
+on:
+  schedule:
+    # Run daily at 06:00 UTC
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  audit-upstream:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Check upstream dsh release & upgrade guides
+        id: upstream
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          node packages/upgrade-audit/src/audit-upstream.mjs --json > upstream-report.json
+          cat upstream-report.json
+          echo "has_update=$(node -e "console.log(JSON.parse(require('fs').readFileSync('upstream-report.json','utf8')).hasUpdate)")" >> "$GITHUB_OUTPUT"
+          echo "latest_version=$(node -e "console.log(JSON.parse(require('fs').readFileSync('upstream-report.json','utf8')).latestVersion)")" >> "$GITHUB_OUTPUT"
+
+      - name: Install latest @deepseek-ai/dsh and run privacy config canary
+        if: steps.upstream.outputs.has_update == 'true' || github.event_name == 'workflow_dispatch'
+        id: canary
+        continue-on-error: true
+        run: |
+          mkdir -p /tmp/dsh-canary
+          npm --prefix /tmp/dsh-canary install --no-save @deepseek-ai/dsh@${{ steps.upstream.outputs.latest_version }} || npm --prefix /tmp/dsh-canary install --no-save @deepseek-ai/dsh@latest
+          DSH_CLI_BIN=/tmp/dsh-canary/node_modules/.bin/dsh node packages/upgrade-audit/src/audit-config.mjs --json > canary-report.json
+          cat canary-report.json
+
+      - name: Open Jules-labeled upgrade issue if new release or audit failure
+        if: steps.upstream.outputs.has_update == 'true'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const upstream = JSON.parse(fs.readFileSync('upstream-report.json', 'utf8'));
+            const canaryRaw = fs.existsSync('canary-report.json')
+              ? fs.readFileSync('canary-report.json', 'utf8')
+              : 'Canary did not complete cleanly — check workflow logs.';
+            const title = `chore(dsh): audit & update to deepseek-harness v${upstream.latestVersion}`;
+
+            const existing = await github.rest.issues.listForRepo({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'open',
+            });
+            if (existing.data.some((i) => i.title === title)) {
+              core.info('Upgrade issue already open; skipping duplicate.');
+              return;
+            }
+
+            const body = [
+              `A new upstream \`deepseek-ai/deepseek-harness\` release is available: **v${upstream.latestVersion}** (currently pinned: \`${upstream.pinnedVersion}\`).`,
+              '',
+              '### Upgrade Guides Found',
+              upstream.upgradeGuides.length
+                ? upstream.upgradeGuides.map((g) => `- \`${g}\``).join('\n')
+                : '- *(none listed yet)*',
+              '',
+              '### Privacy & Compatibility Canary Result',
+              '```json',
+              canaryRaw.slice(0, 6000),
+              '```',
+              '',
+              '### Instructions for Jules (see `AGENTS.md`)',
+              '1. Inspect any telemetry/analytics/account violations or breaking changes in `profiles/privacy-hardening.patch.yml`.',
+              '2. Update `pinned-dsh-version.json` and patch any affected plugin IDs.',
+              '3. Run `node tests/run-tests.mjs` and open a PR.',
+            ].join('\n');
+
+            // Ensure 'jules' label exists (triggers Google Jules GitHub App automatically)
+            try {
+              await github.rest.issues.createLabel({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                name: 'jules',
+                color: '5b8cff',
+                description: 'Trigger autonomous Google Jules maintenance PR',
+              });
+            } catch {}
+
+            await github.rest.issues.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              title,
+              body,
+              labels: ['jules'],
+            });

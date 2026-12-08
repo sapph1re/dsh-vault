@@ -1,0 +1,278 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { resolveDshInstallation } from './dsh-paths.mjs';
+import {
+  normalizeBundlePath,
+  computeMountPoint,
+  createSparsebundle,
+  mountSparsebundle,
+  unmountSparsebundle,
+} from './apfs.mjs';
+import { snapshotLeakSurfaces, diffLeakSurfaces } from './leak-audit.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+export const REPO_ROOT = path.resolve(__dirname, '..', '..', '..');
+const PRIVACY_PATCH_PATH = path.join(REPO_ROOT, 'profiles', 'privacy-hardening.patch.yml');
+const AGENTS_MD_TEMPLATE = path.join(REPO_ROOT, 'profiles', 'dsh-vault-AGENTS.md');
+const RGUARD_BIN = path.join(REPO_ROOT, 'bin', 'rguard');
+const MENUBAR_BIN = path.join(REPO_ROOT, 'bin', 'dsh-vault-menubar');
+const SIDECAR_ENTRY = path.join(REPO_ROOT, 'packages', 'sidecar', 'src', 'index.mjs');
+
+function installPrivacyProfile(dshHome, { importFromDefaultHome = false, sidecarUrl = 'http://127.0.0.1:43118' } = {}) {
+  const basePatch = fs.readFileSync(PRIVACY_PATCH_PATH, 'utf8');
+  const profiles = ['desktop', 'web'];
+
+  for (const profile of profiles) {
+    const profileDir = path.join(dshHome, 'profiles', profile);
+    fs.mkdirSync(profileDir, { recursive: true, mode: 0o700 });
+
+    const pkgPath = path.join(profileDir, 'package.json');
+    if (!fs.existsSync(pkgPath)) {
+      fs.writeFileSync(
+        pkgPath,
+        JSON.stringify(
+          {
+            name: `dsh-profile-${profile}`,
+            private: true,
+            dependencies: {},
+            dsh: {
+              profile: {
+                bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app'],
+              },
+            },
+          },
+          null,
+          2
+        ) + '\n',
+        { mode: 0o600 }
+      );
+    }
+
+    const cordisYml = path.join(profileDir, 'cordis.yml');
+    if (!fs.existsSync(cordisYml)) {
+      fs.writeFileSync(cordisYml, '[]\n', { mode: 0o600 });
+    }
+
+    const patchPath = path.join(profileDir, 'cordis.patch.yml');
+    if (!fs.existsSync(patchPath)) {
+      let content = basePatch;
+      const existingPatch = path.join(os.homedir(), '.dsh', 'profiles', profile, 'cordis.patch.yml');
+      if (importFromDefaultHome && fs.existsSync(existingPatch)) {
+        const userPatch = fs.readFileSync(existingPatch, 'utf8');
+        content = `${userPatch}\n\n# ── dsh-vault enforced privacy hardening overlay ──\n${basePatch}`;
+      }
+      // Append sidecar MCP hint comment
+      content += `\n# Sidecar dashboard URL (open in Right Sidebar -> Browser tab): ${sidecarUrl}\n`;
+      fs.writeFileSync(patchPath, content, { mode: 0o600 });
+    }
+  }
+
+  // Optionally copy .env and .credentials.yaml into the encrypted vault
+  if (importFromDefaultHome) {
+    for (const secretFile of ['.env', '.credentials.yaml']) {
+      const src = path.join(os.homedir(), '.dsh', secretFile);
+      const dst = path.join(dshHome, secretFile);
+      if (fs.existsSync(src) && !fs.existsSync(dst)) {
+        fs.copyFileSync(src, dst);
+        fs.chmodSync(dst, 0o600);
+      }
+    }
+  }
+}
+
+export async function initVault({ vaultPath, passphrase, size = '50g', importExisting = false }) {
+  const bundlePath = await createSparsebundle({ vaultPath, passphrase, size });
+  const mountPoint = computeMountPoint(bundlePath);
+  try {
+    const layout = await mountSparsebundle({ bundlePath, mountPoint, passphrase });
+    installPrivacyProfile(layout.dshHome, { importFromDefaultHome: importExisting });
+    console.log(`[dsh-vault] Initialized encrypted vault at: ${bundlePath}`);
+    console.log(`[dsh-vault] Privacy profile installed inside vault (telemetry disabled).`);
+    if (importExisting) {
+      console.log(`[dsh-vault] Imported existing profile & credentials from ~/.dsh into encrypted vault.`);
+    }
+  } finally {
+    await unmountSparsebundle({ mountPoint });
+    console.log(`[dsh-vault] Vault cleanly locked & detached.`);
+  }
+  return bundlePath;
+}
+
+async function waitForSidecar(url, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const res = await fetch(`${url}/api/health`);
+      if (res.ok) return true;
+    } catch {}
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  return false;
+}
+
+export async function openVault({
+  vaultPath,
+  passphrase,
+  mode = 'desktop',
+  enableSidecar = true,
+  enableMenubar = true,
+  lockOnSleep = true,
+  wrapShell = false,
+  sidecarPort = 43118,
+  maxMemMB = 4096,
+  maxDiskWriteMB = 2048,
+}) {
+  const bundlePath = normalizeBundlePath(vaultPath);
+  const mountPoint = computeMountPoint(bundlePath);
+  const dsh = resolveDshInstallation();
+
+  if (mode === 'desktop' && !dsh.electronBin) {
+    throw new Error(`DeepSeek Harness.app not found at ${dsh.appPath}. Install it or pass --web.`);
+  }
+  if (mode === 'web' && !dsh.cliBin) {
+    throw new Error(`Bundled dsh CLI not found inside ${dsh.appPath}.`);
+  }
+
+  const leakBefore = snapshotLeakSurfaces();
+  const layout = await mountSparsebundle({ bundlePath, mountPoint, passphrase });
+  const sidecarUrl = `http://127.0.0.1:${sidecarPort}`;
+  installPrivacyProfile(layout.dshHome, { sidecarUrl });
+
+  // Install runtime AGENTS.md instructions inside workspace (if not already customized)
+  const workspaceAgentsMd = path.join(layout.workspace, 'AGENTS.md');
+  if (fs.existsSync(AGENTS_MD_TEMPLATE) && !fs.existsSync(workspaceAgentsMd)) {
+    fs.copyFileSync(AGENTS_MD_TEMPLATE, workspaceAgentsMd);
+    fs.chmodSync(workspaceAgentsMd, 0o600);
+  }
+
+  let sidecarProc = null;
+  let menubarProc = null;
+  let dshProc = null;
+  let cleanedUp = false;
+
+  const cleanup = async (reason) => {
+    if (cleanedUp) return;
+    cleanedUp = true;
+    console.log(`\n[dsh-vault] Shutting down (${reason})...`);
+
+    if (dshProc && !dshProc.killed) {
+      try { dshProc.kill('SIGTERM'); } catch {}
+    }
+    if (sidecarProc && !sidecarProc.killed) {
+      try { sidecarProc.kill('SIGTERM'); } catch {}
+    }
+    if (menubarProc && !menubarProc.killed) {
+      try { menubarProc.kill('SIGTERM'); } catch {}
+    }
+
+    await new Promise((r) => setTimeout(r, 600));
+
+    const leakAfter = snapshotLeakSurfaces();
+    const leaks = diffLeakSurfaces(leakBefore, leakAfter);
+    if (leaks.length > 0) {
+      console.warn(`[dsh-vault] WARNING: Detected ${leaks.length} file write(s) outside the encrypted vault:`);
+      for (const l of leaks.slice(0, 15)) {
+        console.warn(`  - [${l.kind}] ${l.path}`);
+      }
+    } else {
+      console.log(`[dsh-vault] Leak audit passed: 0 writes outside the encrypted vault.`);
+    }
+
+    try {
+      const res = await unmountSparsebundle({ mountPoint });
+      console.log(`[dsh-vault] Vault detached & encrypted at rest.${res.killedLingeringPids?.length ? ` (closed ${res.killedLingeringPids.length} lingering proc(s))` : ''}`);
+    } catch (err) {
+      console.error(`[dsh-vault] CRITICAL: Failed to detach vault at ${mountPoint}: ${err.message}`);
+    }
+  };
+
+  process.on('SIGINT', async () => { await cleanup('SIGINT'); process.exit(0); });
+  process.on('SIGTERM', async () => { await cleanup('SIGTERM'); process.exit(0); });
+
+  if (enableSidecar) {
+    sidecarProc = spawn(process.execPath, [SIDECAR_ENTRY], {
+      env: {
+        ...process.env,
+        DSH_VAULT_SIDECAR_PORT: String(sidecarPort),
+        DSH_VAULT_STATE_DIR: layout.sidecar,
+        DSH_VAULT_WORKSPACE: layout.workspace,
+        DSH_HOME: layout.dshHome,
+        ...(dsh.cliBin ? { DSH_CLI_BIN: dsh.cliBin } : {}),
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    sidecarProc.stdout.on('data', (d) => process.stdout.write(`[sidecar] ${d}`));
+    sidecarProc.stderr.on('data', (d) => process.stderr.write(`[sidecar] ${d}`));
+    const ready = await waitForSidecar(sidecarUrl);
+    if (ready) {
+      console.log(`[dsh-vault] Sidecar ready: ${sidecarUrl} (open in dsh Right Sidebar -> Browser tab)`);
+      console.log(`[dsh-vault] Sidecar MCP endpoint: ${sidecarUrl}/mcp`);
+    }
+  }
+
+  if (enableMenubar && process.platform === 'darwin' && fs.existsSync(MENUBAR_BIN)) {
+    const vaultName = path.basename(bundlePath, '.sparsebundle');
+    const mbArgs = [
+      '--launcher-pid', String(process.pid),
+      '--vault-name', vaultName,
+      '--sidecar-url', sidecarUrl,
+      ...(lockOnSleep ? [] : ['--no-lock-on-sleep']),
+    ];
+    menubarProc = spawn(MENUBAR_BIN, mbArgs, { stdio: 'ignore' });
+  }
+
+  const childEnv = {
+    ...process.env,
+    DSH_HOME: layout.dshHome,
+    TMPDIR: layout.tmp,
+    TEMP: layout.tmp,
+    TMP: layout.tmp,
+    HISTFILE: '/dev/null',
+    DSH_TELEMETRY_MODE: 'DISABLED',
+    DSH_PRODUCT_ANALYTICS_OTLP_URL: '',
+    DSH_VAULT_MOUNT: mountPoint,
+    DSH_VAULT_WORKSPACE: layout.workspace,
+    DSH_VAULT_SIDECAR_URL: sidecarUrl,
+    RGUARD_MAX_MEM_MB: String(maxMemMB),
+    RGUARD_MAX_DISK_WRITE_MB: String(maxDiskWriteMB),
+    RGUARD_TELEMETRY_URL: `${sidecarUrl}/api/rguard/event`,
+  };
+  if (fs.existsSync(RGUARD_BIN)) {
+    childEnv.RGUARD_BIN = RGUARD_BIN;
+    childEnv.PATH = `${path.dirname(RGUARD_BIN)}:${childEnv.PATH || ''}`;
+    if (wrapShell) {
+      childEnv.RGUARD_REAL_SHELL = process.env.SHELL || '/bin/zsh';
+      childEnv.SHELL = RGUARD_BIN;
+    }
+  }
+
+  console.log(`[dsh-vault] Launching DeepSeek Harness (${dsh.version || 'unknown'}) in ${mode} mode...`);
+  console.log(`[dsh-vault] Workspace: ${layout.workspace}`);
+
+  if (mode === 'desktop') {
+    dshProc = spawn(
+      dsh.electronBin,
+      [`--user-data-dir=${layout.electronUserData}`],
+      { env: childEnv, stdio: 'inherit', cwd: layout.workspace }
+    );
+  } else {
+    dshProc = spawn(
+      dsh.cliBin,
+      ['--profile', 'web', '--patch', PRIVACY_PATCH_PATH, 'web'],
+      { env: childEnv, stdio: 'inherit', cwd: layout.workspace }
+    );
+  }
+
+  await new Promise((resolve) => {
+    dshProc.on('close', () => resolve());
+    dshProc.on('error', (err) => {
+      console.error(`[dsh-vault] Failed to run DeepSeek Harness: ${err.message}`);
+      resolve();
+    });
+  });
+
+  await cleanup('app-exit');
+}

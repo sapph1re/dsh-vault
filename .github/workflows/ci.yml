@@ -1,0 +1,23 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Build native macOS rguard & Menu Bar app
+        if: runner.os == 'macOS'
+        run: ./scripts/build-macos-app.sh
+      - name: Run full test suite
+        run: node tests/run-tests.mjs

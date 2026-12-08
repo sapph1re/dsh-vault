@@ -1,0 +1,473 @@
+#!/usr/bin/env node
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+import { createSidecarServer } from '../packages/sidecar/src/index.mjs';
+import { runConfigAudit, parseTopLevelEntries } from '../packages/upgrade-audit/src/audit-config.mjs';
+import { resolveDshInstallation } from '../packages/vault/src/dsh-paths.mjs';
+import { snapshotLeakSurfaces, diffLeakSurfaces } from '../packages/vault/src/leak-audit.mjs';
+import {
+  createSparsebundle,
+  mountSparsebundle,
+  unmountSparsebundle,
+  isMounted,
+} from '../packages/vault/src/apfs.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, '..');
+const RGUARD_BIN = path.join(REPO_ROOT, 'bin', 'rguard');
+const MENUBAR_BIN = path.join(REPO_ROOT, 'bin', 'dsh-vault-menubar');
+const APP_BUNDLE = path.join(REPO_ROOT, 'dist', 'DSH Vault.app');
+
+let passed = 0;
+let skipped = 0;
+
+async function test(name, fn) {
+  try {
+    const res = await fn();
+    if (res === 'SKIP') {
+      skipped++;
+      console.log(`  SKIP  ${name}`);
+    } else {
+      passed++;
+      console.log(`  PASS  ${name}`);
+    }
+  } catch (err) {
+    console.error(`  FAIL  ${name}`);
+    console.error(`        ${err.stack || err.message}`);
+    process.exitCode = 1;
+  }
+}
+
+console.log('Running dsh-vault automated test suite...\n');
+
+// 1. Sidecar: Wakeups + Driver↔Navigator + MCP JSON-RPC + Dashboard HTML
+await test('sidecar: MCP initialize, tools/list, charter, loop-trigger, pre-action gate, swap_roles, wakeups', async () => {
+  const tmpState = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-vault-sidecar-test-'));
+  const sidecar = createSidecarServer({ port: 0, stateDir: tmpState });
+  const port = await sidecar.start();
+  const base = `http://127.0.0.1:${port}`;
+
+  try {
+    // Dashboard HTML loads
+    const dashRes = await fetch(`${base}/`);
+    assert.equal(dashRes.status, 200);
+    const html = await dashRes.text();
+    assert.ok(html.includes('Driver ↔ Nav'));
+
+    const mcp = async (method, params = {}) => {
+      const r = await fetch(`${base}/mcp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+      });
+      assert.equal(r.status, 200);
+      return r.json();
+    };
+
+    const init = await mcp('initialize');
+    assert.equal(init.result.serverInfo.name, 'dsh-vault-sidecar');
+
+    const toolsList = await mcp('tools/list');
+    assert.ok(toolsList.result.tools.length >= 8);
+
+    // Create domain-agnostic Task Charter (non-coding web/API task!)
+    const chCall = await mcp('tools/call', {
+      name: 'charter_create',
+      arguments: {
+        title: 'Vendor API research & draft outreach',
+        goal: 'Compare 3 vendor APIs and draft one outreach email without sending it automatically',
+        acceptance_criteria: ['Compare pricing of 3 APIs', 'Verify auth flow from live docs'],
+        constraints: ['Never send email without Pre-Action Gate approval'],
+        driver_model: 'deepseek-v4-flash',
+        navigator_model: 'glm-5-3',
+        cadence_steps: 5,
+      },
+    });
+    const charter = JSON.parse(chCall.result.content[0].text);
+    assert.equal(charter.driverModel, 'deepseek-v4-flash');
+    assert.equal(charter.navigatorModel, 'glm-5-3');
+
+    // Simulate repeated URL loop on web browsing (domain-agnostic trigger!)
+    let stepOut;
+    for (let i = 0; i < 3; i++) {
+      const r = await mcp('tools/call', {
+        name: 'copilot_report_step',
+        arguments: {
+          charter_id: charter.id,
+          tool: 'browser_open',
+          target: 'https://vendor.example.com/pricing',
+          summary: 'Reloaded pricing page, hit cookie wall again',
+          status: 'ok',
+        },
+      });
+      stepOut = JSON.parse(r.result.content[0].text);
+    }
+    assert.equal(stepOut.needsNavigatorReview, true);
+    assert.ok(stepOut.triggers.some((t) => t.includes('repeated_target_loop')));
+
+    // Pre-Action Gate for irreversible external side effect
+    const gateCall = await mcp('tools/call', {
+      name: 'copilot_pre_action_gate',
+      arguments: {
+        charter_id: charter.id,
+        action: 'send_email',
+        target: 'sales@vendor.example.com',
+        payload_preview: 'Hi, requesting enterprise quote...',
+      },
+    });
+    const gateRes = JSON.parse(gateCall.result.content[0].text);
+    assert.equal(gateRes.gate.status, 'pending');
+
+    // Navigator blocks and swaps roles symmetrically!
+    const swapCall = await mcp('tools/call', {
+      name: 'copilot_navigator_verdict',
+      arguments: {
+        charter_id: charter.id,
+        gate_id: gateRes.gate.id,
+        decision: 'swap_roles',
+        note: 'Driver tried to send email before verifying auth docs; taking the wheel.',
+      },
+    });
+    const swapRes = JSON.parse(swapCall.result.content[0].text);
+    assert.equal(swapRes.currentDriver, 'glm-5-3');
+    assert.equal(swapRes.currentNavigator, 'deepseek-v4-flash');
+
+    // Durable wakeup timer fires
+    const wkCall = await mcp('tools/call', {
+      name: 'wakeup_schedule',
+      arguments: {
+        kind: 'timer',
+        delay_seconds: 1,
+        prompt: 'Check async API job status',
+      },
+    });
+    const wk = JSON.parse(wkCall.result.content[0].text);
+    assert.equal(wk.status, 'pending');
+    await new Promise((r) => setTimeout(r, 1500));
+    sidecar.wakeups.tick();
+    const fired = sidecar.wakeups.list('fired');
+    assert.ok(fired.some((x) => x.id === wk.id));
+  } finally {
+    await sidecar.stop();
+    fs.rmSync(tmpState, { recursive: true, force: true });
+  }
+});
+
+// 2. YAML parser unit check for upgrade-audit
+await test('upgrade-audit: top-level YAML entry parser accurately flags enabled vs disabled telemetry', () => {
+  const sample = [
+    '- id: otel',
+    "  name: '@deepseek-ai/dsh-otel'",
+    '  disabled: true',
+    '- id: desktop-product-telemetry',
+    "  name: '@deepseek-ai/dsh-host-product-telemetry-otel'",
+    '  disabled: false',
+  ].join('\n');
+  const entries = parseTopLevelEntries(sample);
+  assert.equal(entries.length, 2);
+  assert.equal(entries[0].disabled, true);
+  assert.equal(entries[1].disabled, false);
+});
+
+// 3. Live config audit against installed DeepSeek Harness.app (if present)
+await test('upgrade-audit: live dsh --dump-config with privacy-hardening.patch.yml has 0 telemetry & 0 FS leaks', () => {
+  const dsh = resolveDshInstallation();
+  if (!dsh.cliBin) return 'SKIP';
+  const result = runConfigAudit({ cliBin: dsh.cliBin });
+  assert.equal(result.telemetryViolations.length, 0, `Telemetry violations: ${JSON.stringify(result.telemetryViolations)}`);
+  assert.equal(result.fsLeaks.length, 0, `FS leaks: ${JSON.stringify(result.fsLeaks)}`);
+  assert.equal(result.ok, true);
+});
+
+// 4. Native macOS rguard tests (RAM kill + Disk write kill + normal exit)
+await test('rguard (macOS): kills runaway RAM child process and reports structured [RESOURCE_GUARD_KILLED]', () => {
+  if (process.platform !== 'darwin' || !fs.existsSync(RGUARD_BIN)) return 'SKIP';
+  const res = spawnSync(
+    RGUARD_BIN,
+    ['--max-mem-mb', '40', '--poll-ms', '100', '--', 'python3', '-c', 'import time; a = bytearray(90*1024*1024); time.sleep(5)'],
+    { encoding: 'utf8', timeout: 10000 }
+  );
+  assert.equal(res.status, 137);
+  assert.ok(res.stderr.includes('[RESOURCE_GUARD_KILLED]'));
+  assert.ok(res.stderr.includes('memory_limit_exceeded'));
+});
+
+await test('rguard (macOS): kills runaway disk-writing process and reports disk_write_limit_exceeded', () => {
+  if (process.platform !== 'darwin' || !fs.existsSync(RGUARD_BIN)) return 'SKIP';
+  const tmpFile = path.join(os.tmpdir(), `rguard-disk-test-${process.pid}.bin`);
+  try {
+    const res = spawnSync(
+      RGUARD_BIN,
+      [
+        '--max-mem-mb', '512',
+        '--max-disk-write-mb', '10',
+        '--poll-ms', '80',
+        '--',
+        'python3', '-c',
+        `import time; f=open(${JSON.stringify(tmpFile)},'wb'); [ (f.write(b'x'*1048576), f.flush(), time.sleep(0.03)) for _ in range(35) ]; time.sleep(2)`,
+      ],
+      { encoding: 'utf8', timeout: 10000 }
+    );
+    assert.equal(res.status, 152, `Expected exit 152, got ${res.status}; stderr=${res.stderr}`);
+    assert.ok(res.stderr.includes('disk_write_limit_exceeded'));
+  } finally {
+    fs.rmSync(tmpFile, { force: true });
+  }
+});
+
+// 5. macOS Encrypted APFS Sparsebundle create -> mount -> write -> auto-unmount lifecycle!
+await test('vault (macOS): APFS AES-256 sparsebundle create, private mount, Spotlight exclusion, and clean detach', async () => {
+  if (process.platform !== 'darwin') return 'SKIP';
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-vault-apfs-test-'));
+  const vaultBase = path.join(tmpDir, 'test-vault');
+  const mountPoint = path.join(tmpDir, 'mnt');
+  const passphrase = 'test-passphrase-never-used-in-prod-1234';
+
+  try {
+    const bundlePath = await createSparsebundle({
+      vaultPath: vaultBase,
+      passphrase,
+      size: '50m',
+      volumeName: 'dsh-test-vault',
+    });
+    assert.ok(fs.existsSync(bundlePath));
+
+    const layout = await mountSparsebundle({ bundlePath, mountPoint, passphrase });
+    assert.equal(isMounted(mountPoint), true);
+    assert.ok(fs.existsSync(path.join(mountPoint, '.metadata_never_index')));
+    assert.ok(fs.existsSync(layout.dshHome));
+    assert.ok(fs.existsSync(layout.electronUserData));
+    assert.ok(fs.existsSync(layout.tmp));
+
+    // Write a secret file inside the mounted encrypted volume
+    const secretFile = path.join(layout.workspace, 'secret.txt');
+    fs.writeFileSync(secretFile, 'top-secret-agent-transcript');
+    assert.equal(fs.readFileSync(secretFile, 'utf8'), 'top-secret-agent-transcript');
+
+    // Clean unmount
+    await unmountSparsebundle({ mountPoint });
+    assert.equal(isMounted(mountPoint), false);
+    assert.equal(fs.existsSync(secretFile), false);
+  } finally {
+    try { await unmountSparsebundle({ mountPoint, force: true }); } catch {}
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+// 6. Leak audit sanity check
+await test('vault: leak-audit detects newly created file outside vault', () => {
+  const before = snapshotLeakSurfaces();
+  const fakeLeak = path.join('/tmp', `dsh-test-leak-${process.pid}.tmp`);
+  try {
+    fs.writeFileSync(fakeLeak, 'leak');
+    const after = snapshotLeakSurfaces();
+    const leaks = diffLeakSurfaces(before, after);
+    assert.ok(leaks.some((l) => l.path === fakeLeak && l.kind === 'created'));
+  } finally {
+    fs.rmSync(fakeLeak, { force: true });
+  }
+});
+
+// 7. Autonomous Navigator LLM auto-evaluation + DshLiveBridge directive delivery + webhook push
+await test('sidecar: auto-invokes Navigator LLM on Pre-Action Gate, swaps roles, and delivers directives via MCP poll', async () => {
+  const tmpState = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-vault-nav-test-'));
+  let llmCalls = 0;
+  const mockNavigatorFetch = async () => {
+    llmCalls++;
+    return {
+      ok: true,
+      json: async () => ({
+        choices: [
+          {
+            message: {
+              content: JSON.stringify({
+                decision: 'swap_roles',
+                note: 'Driver attempted to submit external web form with unverified pricing; Navigator taking over.',
+                newPlan: 'Verify pricing table first, then re-open Pre-Action Gate.',
+              }),
+            },
+          },
+        ],
+      }),
+    };
+  };
+
+  const sidecar = createSidecarServer({
+    port: 0,
+    stateDir: tmpState,
+    navigatorConfig: {
+      configured: true,
+      provider: 'mock-venice',
+      baseUrl: 'http://127.0.0.1:9999/v1',
+      apiKey: 'test-key',
+      model: 'z-ai-glm-5-3',
+    },
+    navigatorFetch: mockNavigatorFetch,
+  });
+  const port = await sidecar.start();
+  const base = `http://127.0.0.1:${port}`;
+
+  try {
+    const mcp = async (method, params = {}) => {
+      const r = await fetch(`${base}/mcp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+      });
+      return r.json();
+    };
+
+    const ch = JSON.parse(
+      (await mcp('tools/call', {
+        name: 'charter_create',
+        arguments: {
+          goal: 'Submit vendor quote request only after verifying pricing',
+          constraints: ['Verify pricing before form submission'],
+          driver_model: 'deepseek-v4-flash',
+          navigator_model: 'z-ai-glm-5-3',
+        },
+      })).result.content[0].text
+    );
+
+    const gateRes = JSON.parse(
+      (await mcp('tools/call', {
+        name: 'copilot_pre_action_gate',
+        arguments: {
+          charter_id: ch.id,
+          action: 'submit_form',
+          target: 'https://vendor.example.com/quote',
+          payload_preview: 'seats=50, plan=enterprise',
+        },
+      })).result.content[0].text
+    );
+
+    assert.equal(llmCalls, 1);
+    assert.equal(gateRes.navigatorVerdict.verdict.decision, 'swap_roles');
+    assert.equal(gateRes.navigatorVerdict.currentDriver, 'z-ai-glm-5-3');
+    assert.equal(gateRes.navigatorVerdict.currentNavigator, 'deepseek-v4-flash');
+
+    // Driver polls durable bridge directives and receives the swap_roles notice!
+    const polled = JSON.parse(
+      (await mcp('tools/call', { name: 'copilot_poll_directives', arguments: {} })).result.content[0].text
+    );
+    assert.ok(polled.directives.length >= 1);
+    assert.equal(polled.directives[0].kind, 'swap_roles');
+  } finally {
+    await sidecar.stop();
+    fs.rmSync(tmpState, { recursive: true, force: true });
+  }
+});
+
+// 8. End-to-end rguard -> Sidecar live telemetry push on real macOS RAM kill
+await test('integration (macOS): rguard pushes live kill event straight into Sidecar dashboard & MCP rguard_status', async () => {
+  if (process.platform !== 'darwin' || !fs.existsSync(RGUARD_BIN)) return 'SKIP';
+  const tmpState = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-vault-rguard-sidecar-'));
+  const sidecar = createSidecarServer({ port: 0, stateDir: tmpState });
+  const port = await sidecar.start();
+  const base = `http://127.0.0.1:${port}`;
+
+  try {
+    const res = spawnSync(
+      RGUARD_BIN,
+      [
+        '--max-mem-mb', '40',
+        '--poll-ms', '100',
+        '--telemetry-url', `${base}/api/rguard/event`,
+        '--',
+        'python3', '-c', 'import time; a = bytearray(90*1024*1024); time.sleep(5)',
+      ],
+      { encoding: 'utf8', timeout: 10000 }
+    );
+    assert.equal(res.status, 137);
+
+    const stateRes = await fetch(`${base}/api/state`);
+    const state = await stateRes.json();
+    assert.equal(state.rguard.kills.length, 1);
+    assert.equal(state.rguard.kills[0].reason, 'memory_limit_exceeded');
+  } finally {
+    await sidecar.stop();
+    fs.rmSync(tmpState, { recursive: true, force: true });
+  }
+});
+
+// 9. Native macOS Menu Bar binary & DSH Vault.app bundle verification
+await test('macos-app (macOS): dsh-vault-menubar binary and dist/DSH Vault.app bundle built cleanly', () => {
+  if (process.platform !== 'darwin') return 'SKIP';
+  assert.ok(fs.existsSync(MENUBAR_BIN), 'dsh-vault-menubar binary missing');
+  const ver = execFileSync(MENUBAR_BIN, ['--version'], { encoding: 'utf8' }).trim();
+  assert.ok(ver.startsWith('dsh-vault-menubar'));
+  assert.ok(fs.existsSync(path.join(APP_BUNDLE, 'Contents', 'Info.plist')));
+  assert.ok(fs.existsSync(path.join(APP_BUNDLE, 'Contents', 'MacOS', 'dsh-vault-app')));
+});
+
+// 10. Nested Sessions Tree: arbitrary depth spawn -> cross-session messaging -> child summary delivered to parent
+await test('sidecar: nested session tree (root -> child -> grandchild), messaging, and parent summary delivery', async () => {
+  const tmpState = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-vault-nested-test-'));
+  const sidecar = createSidecarServer({ port: 0, stateDir: tmpState });
+  const port = await sidecar.start();
+  const base = `http://127.0.0.1:${port}`;
+
+  try {
+    const mcp = async (method, params = {}) => {
+      const r = await fetch(`${base}/mcp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+      });
+      return r.json();
+    };
+
+    const root = JSON.parse(
+      (await mcp('tools/call', {
+        name: 'session_spawn_nested',
+        arguments: { title: 'Master Orchestrator', goal: 'Coordinate research and implementation', role: 'orchestrator' },
+      })).result.content[0].text
+    );
+    const child = JSON.parse(
+      (await mcp('tools/call', {
+        name: 'session_spawn_nested',
+        arguments: { parent_id: root.id, title: 'API Research', goal: 'Analyze competitor APIs', model: 'z-ai-glm-5-3' },
+      })).result.content[0].text
+    );
+    const grand = JSON.parse(
+      (await mcp('tools/call', {
+        name: 'session_spawn_nested',
+        arguments: { parent_id: child.id, title: 'Pricing Parser', goal: 'Extract rate limits' },
+      })).result.content[0].text
+    );
+
+    assert.equal(grand.depth, 2);
+    assert.ok(grand.pathName.includes('master-orchestrator/api-research/pricing-parser'));
+
+    // Cross-session message + child completion pushes concise summary to parent inbox
+    await mcp('tools/call', {
+      name: 'session_message',
+      arguments: { from_session_id: root.id, to_session_id: child.id, message: 'Focus on rate limits first' },
+    });
+    await mcp('tools/call', {
+      name: 'session_update_status',
+      arguments: { session_id: child.id, status: 'done', summary: 'Found 3 APIs; Vendor B has best rate limits.' },
+    });
+
+    const treeState = JSON.parse(
+      (await mcp('tools/call', { name: 'session_tree_list', arguments: {} })).result.content[0].text
+    );
+    assert.equal(treeState.flatCount, 3);
+    assert.equal(treeState.tree[0].children[0].children[0].id, grand.id);
+
+    const parentDirectives = JSON.parse(
+      (await mcp('tools/call', { name: 'copilot_poll_directives', arguments: { session_id: root.id } })).result.content[0].text
+    );
+    assert.ok(parentDirectives.directives.some((d) => d.kind === 'nested_session_update' && d.message.includes('Vendor B')));
+  } finally {
+    await sidecar.stop();
+    fs.rmSync(tmpState, { recursive: true, force: true });
+  }
+});
+
+console.log(`\nSummary: ${passed} passed, ${skipped} skipped.`);
