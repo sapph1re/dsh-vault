@@ -1,4 +1,4 @@
-# AGENTS.md — Maintenance & Upgrade Contract for AI Agents (including Google Jules)
+# AGENTS.md — Maintenance & Upgrade Contract for AI Agents (Google Antigravity / CI)
 
 This repository (`dsh-vault`) is a zero-fork companion toolkit around `deepseek-ai/deepseek-harness` (`dsh`).
 Its primary design rule is **zero/minimal coupling to volatile `dsh` internals**.

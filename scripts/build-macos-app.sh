@@ -13,10 +13,10 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
   exit 0
 fi
 
-# 1. Ensure rguard is compiled
+# 1. Build native macOS rguard
 "$ROOT_DIR/scripts/build-rguard.sh"
 
-# 2. Compile native macOS Menu Bar + Sleep/Lock Watchdog
+# 2. Build lightweight Menu Bar companion (for CLI `dsh-vault open`)
 echo "Compiling native macOS Menu Bar & Sleep-Lock Watchdog..."
 swiftc -O -framework AppKit \
   "$ROOT_DIR/packages/macos-menubar/src/main.swift" \
@@ -24,11 +24,17 @@ swiftc -O -framework AppKit \
 chmod +x "$BIN_DIR/dsh-vault-menubar"
 echo "Built: $BIN_DIR/dsh-vault-menubar"
 
-# 3. Assemble double-clickable DSH Vault.app bundle
+# 3. Build full native macOS GUI application (DSH Vault.app)
+echo "Compiling native macOS GUI app (DSH Vault.app)..."
 rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 
-cat > "$APP_DIR/Contents/Info.plist" << 'PLIST'
+swiftc -O -framework AppKit \
+  "$ROOT_DIR/packages/macos-app/src/main.swift" \
+  -o "$APP_DIR/Contents/MacOS/DSH Vault"
+chmod +x "$APP_DIR/Contents/MacOS/DSH Vault"
+
+cat > "$APP_DIR/Contents/Info.plist" << PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -38,57 +44,23 @@ cat > "$APP_DIR/Contents/Info.plist" << 'PLIST'
   <key>CFBundleDisplayName</key>
   <string>DSH Vault</string>
   <key>CFBundleIdentifier</key>
-  <string>dev.dsh-vault.launcher</string>
+  <string>dev.dsh-vault.app</string>
   <key>CFBundleVersion</key>
-  <string>0.2.0</string>
+  <string>0.3.0</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.2.0</string>
+  <string>0.3.0</string>
   <key>CFBundleExecutable</key>
-  <string>dsh-vault-app</string>
+  <string>DSH Vault</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>LSMinimumSystemVersion</key>
   <string>13.0</string>
-  <key>LSUIElement</key>
+  <key>NSHighResolutionCapable</key>
   <true/>
+  <key>DSHVaultRepoRoot</key>
+  <string>$ROOT_DIR</string>
 </dict>
 </plist>
 PLIST
 
-cat > "$APP_DIR/Contents/MacOS/dsh-vault-app" << EOF
-#!/usr/bin/env bash
-set -euo pipefail
-
-export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-REPO_ROOT="$ROOT_DIR"
-CONFIG_DIR="\$HOME/.config/dsh-vault"
-LAST_VAULT_FILE="\$CONFIG_DIR/last-vault"
-mkdir -p "\$CONFIG_DIR"
-
-VAULT_PATH=""
-if [[ -f "\$LAST_VAULT_FILE" ]]; then
-  CANDIDATE="\$(cat "\$LAST_VAULT_FILE")"
-  if [[ -d "\$CANDIDATE" ]]; then
-    VAULT_PATH="\$CANDIDATE"
-  fi
-fi
-
-if [[ -z "\$VAULT_PATH" ]]; then
-  VAULT_PATH="\$(osascript -e 'POSIX path of (choose file with prompt "Select your encrypted .sparsebundle vault (or run dsh-vault init first):" of type {"sparsebundle"})' 2>/dev/null || true)"
-  if [[ -z "\$VAULT_PATH" ]]; then
-    exit 0
-  fi
-  echo "\$VAULT_PATH" > "\$LAST_VAULT_FILE"
-fi
-
-PASSPHRASE="\$(osascript -e 'text returned of (display dialog "Enter passphrase to unlock DSH Vault:" default answer "" with hidden answer with title "DSH Vault" buttons {"Cancel", "Unlock"} default button "Unlock")' 2>/dev/null || true)"
-if [[ -z "\$PASSPHRASE" ]]; then
-  exit 0
-fi
-
-export DSH_VAULT_PASSPHRASE="\$PASSPHRASE"
-exec node "\$REPO_ROOT/packages/vault/bin/dsh-vault.mjs" open "\$VAULT_PATH"
-EOF
-
-chmod +x "$APP_DIR/Contents/MacOS/dsh-vault-app"
-echo "Built macOS App Bundle: $APP_DIR"
+echo "Built native macOS GUI app: $APP_DIR"

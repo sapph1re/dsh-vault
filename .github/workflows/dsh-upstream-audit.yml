@@ -39,7 +39,7 @@ jobs:
           DSH_CLI_BIN=/tmp/dsh-canary/node_modules/.bin/dsh node packages/upgrade-audit/src/audit-config.mjs --json > canary-report.json
           cat canary-report.json
 
-      - name: Open Jules-labeled upgrade issue if new release or audit failure
+      - name: Open upgrade audit issue if new release is available
         if: steps.upstream.outputs.has_update == 'true'
         uses: actions/github-script@v7
         with:
@@ -74,20 +74,19 @@ jobs:
               canaryRaw.slice(0, 6000),
               '```',
               '',
-              '### Instructions for Jules (see `AGENTS.md`)',
+              '### Instructions for AI Maintainer / Google Antigravity (see `AGENTS.md`)',
               '1. Inspect any telemetry/analytics/account violations or breaking changes in `profiles/privacy-hardening.patch.yml`.',
               '2. Update `pinned-dsh-version.json` and patch any affected plugin IDs.',
               '3. Run `node tests/run-tests.mjs` and open a PR.',
             ].join('\n');
 
-            // Ensure 'jules' label exists (triggers Google Jules GitHub App automatically)
             try {
               await github.rest.issues.createLabel({
                 owner: context.repo.owner,
                 repo: context.repo.repo,
-                name: 'jules',
+                name: 'dsh-upgrade',
                 color: '5b8cff',
-                description: 'Trigger autonomous Google Jules maintenance PR',
+                description: 'Automated upstream deepseek-harness compatibility & telemetry audit',
               });
             } catch {}
 
@@ -96,5 +95,5 @@ jobs:
               repo: context.repo.repo,
               title,
               body,
-              labels: ['jules'],
+              labels: ['dsh-upgrade'],
             });

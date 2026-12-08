@@ -395,14 +395,17 @@ await test('integration (macOS): rguard pushes live kill event straight into Sid
   }
 });
 
-// 9. Native macOS Menu Bar binary & DSH Vault.app bundle verification
-await test('macos-app (macOS): dsh-vault-menubar binary and dist/DSH Vault.app bundle built cleanly', () => {
+// 9. Native macOS Menu Bar binary & DSH Vault.app GUI bundle verification
+await test('macos-app (macOS): dsh-vault-menubar binary and native GUI dist/DSH Vault.app bundle built cleanly', () => {
   if (process.platform !== 'darwin') return 'SKIP';
   assert.ok(fs.existsSync(MENUBAR_BIN), 'dsh-vault-menubar binary missing');
   const ver = execFileSync(MENUBAR_BIN, ['--version'], { encoding: 'utf8' }).trim();
   assert.ok(ver.startsWith('dsh-vault-menubar'));
   assert.ok(fs.existsSync(path.join(APP_BUNDLE, 'Contents', 'Info.plist')));
-  assert.ok(fs.existsSync(path.join(APP_BUNDLE, 'Contents', 'MacOS', 'dsh-vault-app')));
+  const guiBin = path.join(APP_BUNDLE, 'Contents', 'MacOS', 'DSH Vault');
+  assert.ok(fs.existsSync(guiBin), 'DSH Vault native GUI binary missing');
+  const guiVer = execFileSync(guiBin, ['--version'], { encoding: 'utf8' }).trim();
+  assert.ok(guiVer.startsWith('DSH Vault GUI'));
 });
 
 // 10. Nested Sessions Tree: arbitrary depth spawn -> cross-session messaging -> child summary delivered to parent
