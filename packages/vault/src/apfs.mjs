@@ -168,11 +168,56 @@ function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
+export const ACTIVE_WORKSPACE_SYMLINK = path.join(os.homedir(), 'DSH-Vault-Active');
+
+export function linkActiveWorkspace(workspacePath) {
+  try {
+    const st = fs.lstatSync(ACTIVE_WORKSPACE_SYMLINK);
+    if (st.isSymbolicLink()) {
+      fs.unlinkSync(ACTIVE_WORKSPACE_SYMLINK);
+    } else {
+      return null; // Never overwrite a real user directory/file
+    }
+  } catch {
+    // Does not exist yet
+  }
+  try {
+    fs.symlinkSync(workspacePath, ACTIVE_WORKSPACE_SYMLINK);
+    return ACTIVE_WORKSPACE_SYMLINK;
+  } catch {
+    return null;
+  }
+}
+
+export function unlinkActiveWorkspace() {
+  try {
+    const st = fs.lstatSync(ACTIVE_WORKSPACE_SYMLINK);
+    if (st.isSymbolicLink()) {
+      fs.unlinkSync(ACTIVE_WORKSPACE_SYMLINK);
+    }
+  } catch {
+    // Already removed
+  }
+}
+
 export async function unmountSparsebundle({ mountPoint, force = false }) {
   const real = canonicalMountPoint(mountPoint);
+  unlinkActiveWorkspace();
+
   if (!isMounted(real)) {
     try { fs.rmdirSync(real); } catch {}
     return { detached: true, alreadyUnmounted: true };
+  }
+
+  // Fast path: try clean detach immediately (~150ms when app exited cleanly)
+  if (!force) {
+    try {
+      execFileSync('hdiutil', ['detach', real], { stdio: ['ignore', 'pipe', 'pipe'] });
+      try { fs.rmdirSync(real); } catch {}
+      return { detached: true, alreadyUnmounted: false, killedLingeringPids: [] };
+    } catch {
+      // Resource busy — fall through to open-FD process cleanup
+    }
   }
 
   // Terminate any lingering processes holding open file descriptors inside the vault
@@ -181,12 +226,12 @@ export async function unmountSparsebundle({ mountPoint, force = false }) {
     for (const pid of pids) {
       try { process.kill(pid, 'SIGTERM'); } catch {}
     }
-    await sleep(1500);
+    await sleep(1000);
     const remaining = listOpenPids(real);
     for (const pid of remaining) {
       try { process.kill(pid, 'SIGKILL'); } catch {}
     }
-    await sleep(300);
+    await sleep(250);
   }
 
   try {

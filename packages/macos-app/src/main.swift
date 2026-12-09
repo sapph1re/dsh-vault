@@ -163,6 +163,7 @@ final class VaultController: ObservableObject {
     // Runtime state
     @Published var activeVaultName: String? = nil
     @Published var isLaunching: Bool = false
+    @Published var isLocking: Bool = false
     @Published var auditState: AuditBadgeState = .idle
     @Published var showLogDrawer: Bool = false
     @Published var lastStatusLine: String = "Ready · All vaults encrypted at rest"
@@ -321,11 +322,13 @@ final class VaultController: ObservableObject {
             pipe.fileHandleForReading.readabilityHandler = nil
             Task { @MainActor in
                 guard let self = self else { return }
+                let wasUserLock = self.isLocking
                 self.activeProcess = nil
                 self.activeVaultName = nil
                 self.isLaunching = false
+                self.isLocking = false
                 self.onMenuStateChange?()
-                if p.terminationStatus != 0 {
+                if p.terminationStatus != 0 && !wasUserLock {
                     self.errorBanner = "Vault closed with status \(p.terminationStatus). Check passphrase or log."
                     self.showLogDrawer = true
                 }
@@ -352,9 +355,43 @@ final class VaultController: ObservableObject {
     }
 
     func lockActiveVault() {
-        guard let proc = activeProcess, proc.isRunning else { return }
+        guard !isLocking else { return }
+        guard let proc = activeProcess, proc.isRunning else {
+            activeProcess = nil
+            activeVaultName = nil
+            isLocking = false
+            onMenuStateChange?()
+            return
+        }
+        isLocking = true
+        onMenuStateChange?()
         appendLog("Locking & unmounting active vault...")
         proc.terminate()
+
+        // Safety fallback: if cleanup ever hangs >8s, force-reset UI & run `dsh-vault lock`
+        let vaultToLock = selectedVault
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8.0) { [weak self] in
+            guard let self = self, self.isLocking else { return }
+            if let p = self.activeProcess, p.isRunning {
+                kill(p.processIdentifier, SIGKILL)
+            }
+            if !vaultToLock.isEmpty {
+                self.runNodeTask(args: ["\(self.repoRoot)/packages/vault/bin/dsh-vault.mjs", "lock", vaultToLock]) { _ in }
+            }
+            self.activeProcess = nil
+            self.activeVaultName = nil
+            self.isLocking = false
+            self.onMenuStateChange?()
+        }
+    }
+
+    func openEncryptedWorkspace() {
+        let link = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("DSH-Vault-Active")
+        if FileManager.default.fileExists(atPath: link.path) {
+            NSWorkspace.shared.open(link)
+        } else {
+            appendLog("Unlock a vault first — ~/DSH-Vault-Active appears automatically when unlocked.")
+        }
     }
 
     func stopSyncOnQuit() {
@@ -697,8 +734,12 @@ struct VaultManagerView: View {
                 if vm.activeVaultName != nil {
                     Button { vm.lockActiveVault() } label: {
                         HStack(spacing: 6) {
-                            Image(systemName: "lock.fill")
-                            Text("Lock & Unmount Now")
+                            if vm.isLocking {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Image(systemName: "lock.fill")
+                            }
+                            Text(vm.isLocking ? "Locking & Auditing..." : "Lock & Unmount Now")
                                 .fontWeight(.semibold)
                         }
                         .frame(maxWidth: .infinity)
@@ -709,11 +750,22 @@ struct VaultManagerView: View {
                         )
                     }
                     .buttonStyle(.plain)
+                    .disabled(vm.isLocking)
+                    .opacity(vm.isLocking ? 0.7 : 1.0)
+
+                    Button { vm.openEncryptedWorkspace() } label: {
+                        Label("Vault Dir", systemImage: "folder.fill")
+                            .font(.system(size: 12, weight: .medium))
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 10)
+                            .background(RoundedRectangle(cornerRadius: 10).fill(Color.white.opacity(0.09)))
+                    }
+                    .buttonStyle(.plain)
 
                     Button { vm.openDashboard() } label: {
-                        Label("Dashboard", systemImage: "rectangle.grid.2x2")
+                        Label("Panel", systemImage: "rectangle.grid.2x2")
                             .font(.system(size: 12, weight: .medium))
-                            .padding(.horizontal, 14)
+                            .padding(.horizontal, 11)
                             .padding(.vertical, 10)
                             .background(RoundedRectangle(cornerRadius: 10).fill(Color.white.opacity(0.09)))
                     }
@@ -1037,6 +1089,10 @@ final class DshVaultAppDelegate: NSObject, NSApplicationDelegate {
         showItem.target = self
         menu.addItem(showItem)
 
+        let wsItem = NSMenuItem(title: "Open Encrypted Workspace (~/DSH-Vault-Active)", action: #selector(openWorkspace), keyEquivalent: "w")
+        wsItem.target = self
+        menu.addItem(wsItem)
+
         let dashItem = NSMenuItem(title: "Open Sidecar Dashboard", action: #selector(openDashboard), keyEquivalent: "d")
         dashItem.target = self
         menu.addItem(dashItem)
@@ -1101,6 +1157,8 @@ final class DshVaultAppDelegate: NSObject, NSApplicationDelegate {
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
+
+    @objc func openWorkspace() { vm.openEncryptedWorkspace() }
 
     @objc func openDashboard() { vm.openDashboard() }
 

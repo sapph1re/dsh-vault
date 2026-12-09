@@ -10,6 +10,7 @@ import {
   createSparsebundle,
   mountSparsebundle,
   unmountSparsebundle,
+  linkActiveWorkspace,
 } from './apfs.mjs';
 import { snapshotLeakSurfaces, diffLeakSurfaces } from './leak-audit.mjs';
 
@@ -153,6 +154,7 @@ export async function openVault({
 
   const leakBefore = snapshotLeakSurfaces();
   const layout = await mountSparsebundle({ bundlePath, mountPoint, passphrase });
+  const workspaceLink = linkActiveWorkspace(layout.workspace);
   const sidecarUrl = `http://127.0.0.1:${sidecarPort}`;
   installPrivacyProfile(layout.dshHome, { sidecarUrl });
 
@@ -166,42 +168,45 @@ export async function openVault({
   let sidecarProc = null;
   let menubarProc = null;
   let dshProc = null;
-  let cleanedUp = false;
+  let cleanupPromise = null;
 
-  const cleanup = async (reason) => {
-    if (cleanedUp) return;
-    cleanedUp = true;
-    console.log(`\n[dsh-vault] Shutting down (${reason})...`);
+  const cleanup = (reason) => {
+    if (cleanupPromise) return cleanupPromise;
+    cleanupPromise = (async () => {
+      console.log(`\n[dsh-vault] Shutting down (${reason})...`);
 
-    if (dshProc && !dshProc.killed) {
-      try { dshProc.kill('SIGTERM'); } catch {}
-    }
-    if (sidecarProc && !sidecarProc.killed) {
-      try { sidecarProc.kill('SIGTERM'); } catch {}
-    }
-    if (menubarProc && !menubarProc.killed) {
-      try { menubarProc.kill('SIGTERM'); } catch {}
-    }
-
-    await new Promise((r) => setTimeout(r, 600));
-
-    const leakAfter = snapshotLeakSurfaces();
-    const leaks = diffLeakSurfaces(leakBefore, leakAfter);
-    if (leaks.length > 0) {
-      console.warn(`[dsh-vault] WARNING: Detected ${leaks.length} file write(s) outside the encrypted vault:`);
-      for (const l of leaks.slice(0, 15)) {
-        console.warn(`  - [${l.kind}] ${l.path}`);
+      if (dshProc && !dshProc.killed) {
+        try { dshProc.kill('SIGTERM'); } catch {}
       }
-    } else {
-      console.log(`[dsh-vault] Leak audit passed: 0 writes outside the encrypted vault.`);
-    }
+      if (sidecarProc && !sidecarProc.killed) {
+        try { sidecarProc.kill('SIGTERM'); } catch {}
+      }
+      if (menubarProc && !menubarProc.killed) {
+        try { menubarProc.kill('SIGTERM'); } catch {}
+      }
 
-    try {
-      const res = await unmountSparsebundle({ mountPoint });
-      console.log(`[dsh-vault] Vault detached & encrypted at rest.${res.killedLingeringPids?.length ? ` (closed ${res.killedLingeringPids.length} lingering proc(s))` : ''}`);
-    } catch (err) {
-      console.error(`[dsh-vault] CRITICAL: Failed to detach vault at ${mountPoint}: ${err.message}`);
-    }
+      // Wait briefly for child processes to release file descriptors cleanly
+      await new Promise((r) => setTimeout(r, 400));
+
+      const leakAfter = snapshotLeakSurfaces();
+      const leaks = diffLeakSurfaces(leakBefore, leakAfter);
+      if (leaks.length > 0) {
+        console.warn(`[dsh-vault] WARNING: Detected ${leaks.length} file write(s) outside the encrypted vault:`);
+        for (const l of leaks.slice(0, 15)) {
+          console.warn(`  - [${l.kind}] ${l.path}`);
+        }
+      } else {
+        console.log(`[dsh-vault] Leak audit passed: 0 writes outside the encrypted vault.`);
+      }
+
+      try {
+        const res = await unmountSparsebundle({ mountPoint });
+        console.log(`[dsh-vault] Vault detached & encrypted at rest.${res.killedLingeringPids?.length ? ` (closed ${res.killedLingeringPids.length} lingering proc(s))` : ''}`);
+      } catch (err) {
+        console.error(`[dsh-vault] CRITICAL: Failed to detach vault at ${mountPoint}: ${err.message}`);
+      }
+    })();
+    return cleanupPromise;
   };
 
   process.on('SIGINT', async () => { await cleanup('SIGINT'); process.exit(0); });
@@ -265,7 +270,7 @@ export async function openVault({
   }
 
   console.log(`[dsh-vault] Launching DeepSeek Harness (${dsh.version || 'unknown'}) in ${mode} mode...`);
-  console.log(`[dsh-vault] Workspace: ${layout.workspace}`);
+  console.log(`[dsh-vault] Encrypted workspace: ${workspaceLink || layout.workspace}`);
 
   if (mode === 'desktop') {
     dshProc = spawn(
