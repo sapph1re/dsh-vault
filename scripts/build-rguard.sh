@@ -16,4 +16,6 @@ swiftc -O \
   -o "$OUT_DIR/rguard"
 
 chmod +x "$OUT_DIR/rguard"
-echo "Built: $OUT_DIR/rguard"
+mkdir -p "$OUT_DIR/shims"
+ln -sf "../rguard" "$OUT_DIR/shims/bash"
+echo "Built: $OUT_DIR/rguard (+ bash shim: $OUT_DIR/shims/bash)"

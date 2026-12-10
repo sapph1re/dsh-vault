@@ -509,4 +509,28 @@ await test('vault: recovers empty/corrupt workspace.json automatically from sess
   }
 });
 
+// 12. Transparent PATH bash shim (intercepts dsh-bash-sandbox `bash -c` automatically without wrapping interactive zsh!)
+await test('rguard (macOS): transparent bin/shims/bash intercepts `bash -c` RAM blowup automatically', () => {
+  const shimsDir = path.join(REPO_ROOT, 'bin', 'shims');
+  const bashShim = path.join(shimsDir, 'bash');
+  if (process.platform !== 'darwin' || !fs.existsSync(bashShim)) return 'SKIP';
+  const res = spawnSync(
+    bashShim,
+    ['-c', 'python3 -c "import time; a = bytearray(90*1024*1024); time.sleep(5)"'],
+    {
+      encoding: 'utf8',
+      timeout: 10000,
+      env: {
+        ...process.env,
+        PATH: `${shimsDir}:${process.env.PATH || ''}`,
+        RGUARD_MAX_MEM_MB: '40',
+        RGUARD_POLL_MS: '100',
+      },
+    }
+  );
+  assert.equal(res.status, 137, `Expected exit 137 from bash shim, got ${res.status}; stderr=${res.stderr}`);
+  assert.ok(res.stderr.includes('[RESOURCE_GUARD_KILLED]'));
+  assert.ok(res.stderr.includes('memory_limit_exceeded'));
+});
+
 console.log(`\nSummary: ${passed} passed, ${skipped} skipped.`);

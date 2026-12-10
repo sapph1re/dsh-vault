@@ -20,6 +20,7 @@ export const REPO_ROOT = path.resolve(__dirname, '..', '..', '..');
 const PRIVACY_PATCH_PATH = path.join(REPO_ROOT, 'profiles', 'privacy-hardening.patch.yml');
 const AGENTS_MD_TEMPLATE = path.join(REPO_ROOT, 'profiles', 'dsh-vault-AGENTS.md');
 const RGUARD_BIN = path.join(REPO_ROOT, 'bin', 'rguard');
+const RGUARD_SHIMS_DIR = path.join(REPO_ROOT, 'bin', 'shims');
 const MENUBAR_BIN = path.join(REPO_ROOT, 'bin', 'dsh-vault-menubar');
 const SIDECAR_ENTRY = path.join(REPO_ROOT, 'packages', 'sidecar', 'src', 'index.mjs');
 
@@ -137,7 +138,7 @@ export async function openVault({
   enableSidecar = true,
   enableMenubar = true,
   lockOnSleep = true,
-  wrapShell = false,
+  guardAgentBash = true,
   sidecarPort = 43118,
   maxMemMB = 4096,
   maxDiskWriteMB = 2048,
@@ -277,11 +278,10 @@ export async function openVault({
   };
   if (fs.existsSync(RGUARD_BIN)) {
     childEnv.RGUARD_BIN = RGUARD_BIN;
-    childEnv.PATH = `${path.dirname(RGUARD_BIN)}:${childEnv.PATH || ''}`;
-    if (wrapShell) {
-      childEnv.RGUARD_REAL_SHELL = process.env.SHELL || '/bin/zsh';
-      childEnv.SHELL = RGUARD_BIN;
-    }
+    const extraPath = guardAgentBash && fs.existsSync(RGUARD_SHIMS_DIR)
+      ? `${RGUARD_SHIMS_DIR}:${path.dirname(RGUARD_BIN)}`
+      : path.dirname(RGUARD_BIN);
+    childEnv.PATH = `${extraPath}:${childEnv.PATH || ''}`;
   }
 
   console.log(`[dsh-vault] Launching DeepSeek Harness (${dsh.version || 'unknown'}) in ${mode} mode...`);

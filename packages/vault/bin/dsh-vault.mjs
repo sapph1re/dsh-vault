@@ -126,7 +126,7 @@ async function main() {
       enableSidecar: !flags['no-sidecar'],
       enableMenubar: !flags['no-menubar'],
       lockOnSleep: !flags['no-lock-on-sleep'],
-      wrapShell: Boolean(flags['wrap-shell']),
+      guardAgentBash: !flags['no-rguard-bash'],
       sidecarPort: Number(flags.port || 43118),
       maxMemMB: Number(flags['max-mem-mb'] || 4096),
       maxDiskWriteMB: Number(flags['max-disk-write-mb'] || 2048),

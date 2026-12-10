@@ -27,6 +27,25 @@ func envDouble(_ key: String) -> Double? {
     return Double(s)
 }
 
+func execPassThrough(realShell: String, args: [String]) -> Never {
+    let argv = [realShell] + args
+    let cArgs: [UnsafeMutablePointer<CChar>?] = argv.map { strdup($0) } + [nil]
+    execv(realShell, cArgs)
+    let errStr = String(cString: strerror(errno))
+    FileHandle.standardError.write(Data("[rguard] execv('\(realShell)') failed: \(errStr)\n".utf8))
+    exit(127)
+}
+
+func hasNonInteractiveCommandFlag(_ args: [String]) -> Bool {
+    for a in args {
+        if a == "--" { return false }
+        if a == "-c" || (a.hasPrefix("-") && !a.hasPrefix("--") && a.contains("c")) {
+            return true
+        }
+    }
+    return false
+}
+
 func parseArgs(_ rawArgs: [String]) -> GuardConfig {
     var cfg = GuardConfig()
     if let v = envDouble("RGUARD_MAX_MEM_MB") { cfg.maxMemMB = v }
@@ -36,14 +55,35 @@ func parseArgs(_ rawArgs: [String]) -> GuardConfig {
     if let v = envDouble("RGUARD_POLL_MS"), v >= 50 { cfg.pollMs = UInt32(v) }
     cfg.telemetryUrl = ProcessInfo.processInfo.environment["RGUARD_TELEMETRY_URL"]
 
+    let invokedName = URL(fileURLWithPath: rawArgs.first ?? "rguard").lastPathComponent
     let args = Array(rawArgs.dropFirst())
+
+    // Transparent bash/shell shim mode (e.g. bin/shims/bash -> ../rguard)
+    let isShellShim = (invokedName == "bash" || invokedName == "zsh" || invokedName == "sh")
+    if isShellShim {
+        let realShell = (invokedName == "bash") ? "/bin/bash"
+            : (invokedName == "sh") ? "/bin/sh"
+            : (ProcessInfo.processInfo.environment["RGUARD_REAL_SHELL"] ?? "/bin/zsh")
+        let alreadyGuarded = ProcessInfo.processInfo.environment["RGUARD_ACTIVE"] == "1"
+        // Pass through interactive shells or nested subshells transparently with zero overhead
+        if alreadyGuarded || !hasNonInteractiveCommandFlag(args) {
+            execPassThrough(realShell: realShell, args: args)
+        }
+        cfg.command = [realShell] + args
+        return cfg
+    }
+
     if args.isEmpty {
         printUsageAndExit(1)
     }
 
-    // Transparent SHELL wrapper mode: invoked as `rguard -c "cmd"` or `rguard -lc "cmd"`
+    // Legacy SHELL=rguard wrapper mode: invoked as `rguard -c "cmd"` or `rguard -lc "cmd"`
     if let first = args.first, first.hasPrefix("-") && !first.hasPrefix("--") && first != "-h" {
         let realShell = ProcessInfo.processInfo.environment["RGUARD_REAL_SHELL"] ?? "/bin/zsh"
+        let alreadyGuarded = ProcessInfo.processInfo.environment["RGUARD_ACTIVE"] == "1"
+        if alreadyGuarded || !hasNonInteractiveCommandFlag(args) {
+            execPassThrough(realShell: realShell, args: args)
+        }
         cfg.command = [realShell] + args
         return cfg
     }
@@ -186,6 +226,9 @@ func spawnIsolated(_ argv: [String]) -> pid_t? {
 
     let cArgs: [UnsafeMutablePointer<CChar>?] = argv.map { strdup($0) } + [nil]
     defer { for p in cArgs where p != nil { free(p) } }
+
+    // Mark child environment as already guarded so nested `bash -c` inside the same tree isn't double-wrapped
+    setenv("RGUARD_ACTIVE", "1", 1)
 
     let rc = posix_spawnp(&pid, argv[0], nil, &attr, cArgs, environ)
     if rc != 0 {

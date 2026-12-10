@@ -59,7 +59,7 @@ struct UserPrefs: Codable {
     var diskLimitMB: String = "2048"
     var autoLockOnSleep: Bool = true
     var enableSidecar: Bool = true
-    var wrapShellWithRguard: Bool = false
+    var guardAgentBash: Bool = true
 }
 
 final class VaultStore {
@@ -173,7 +173,7 @@ final class VaultController: ObservableObject {
     @Published var diskLimitMB: String = "2048" { didSet { persistPrefs() } }
     @Published var autoLockOnSleep: Bool = true { didSet { persistPrefs(); onMenuStateChange?() } }
     @Published var enableSidecar: Bool = true { didSet { persistPrefs() } }
-    @Published var wrapShellWithRguard: Bool = false { didSet { persistPrefs() } }
+    @Published var guardAgentBash: Bool = true { didSet { persistPrefs() } }
     var lastValidRamMB: String = "4096"
     var lastValidDiskMB: String = "2048"
     private var isHydratingPrefs = false
@@ -215,7 +215,7 @@ final class VaultController: ObservableObject {
         lastValidDiskMB = diskLimitMB
         autoLockOnSleep = p.autoLockOnSleep
         enableSidecar = p.enableSidecar
-        wrapShellWithRguard = p.wrapShellWithRguard
+        guardAgentBash = p.guardAgentBash
         isHydratingPrefs = false
     }
 
@@ -226,7 +226,7 @@ final class VaultController: ObservableObject {
             diskLimitMB: sanitizePositiveInt(diskLimitMB, fallback: lastValidDiskMB),
             autoLockOnSleep: autoLockOnSleep,
             enableSidecar: enableSidecar,
-            wrapShellWithRguard: wrapShellWithRguard
+            guardAgentBash: guardAgentBash
         )
         store.savePrefs(p)
     }
@@ -385,7 +385,7 @@ final class VaultController: ObservableObject {
             "--max-disk-write-mb", diskLimitMB.isEmpty ? "2048" : diskLimitMB,
         ]
         if !enableSidecar { args.append("--no-sidecar") }
-        if wrapShellWithRguard { args.append("--wrap-shell") }
+        if !guardAgentBash { args.append("--no-rguard-bash") }
 
         let proc = buildNodeProcess(args: args, extraEnv: ["DSH_VAULT_PASSPHRASE": pass])
         let pipe = Pipe()
@@ -839,8 +839,8 @@ struct VaultManagerView: View {
                     .toggleStyle(.switch)
                     .controlSize(.small)
 
-                    Toggle(isOn: $vm.wrapShellWithRguard) {
-                        Label("Wrap default SHELL globally with rguard", systemImage: "terminal")
+                    Toggle(isOn: $vm.guardAgentBash) {
+                        Label("Auto-guard all agent bash commands with rguard", systemImage: "shield.lefthalf.filled")
                             .font(.system(size: 12))
                     }
                     .toggleStyle(.switch)
