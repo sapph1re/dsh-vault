@@ -10,6 +10,7 @@ import { createSidecarServer } from '../packages/sidecar/src/index.mjs';
 import { runConfigAudit, parseTopLevelEntries } from '../packages/upgrade-audit/src/audit-config.mjs';
 import { resolveDshInstallation } from '../packages/vault/src/dsh-paths.mjs';
 import { snapshotLeakSurfaces, diffLeakSurfaces } from '../packages/vault/src/leak-audit.mjs';
+import { recoverWorkspaceJsonIfNeeded, backupWorkspaceJsonIfHealthy } from '../packages/vault/src/workspace-recovery.mjs';
 import {
   createSparsebundle,
   mountSparsebundle,
@@ -470,6 +471,41 @@ await test('sidecar: nested session tree (root -> child -> grandchild), messagin
   } finally {
     await sidecar.stop();
     fs.rmSync(tmpState, { recursive: true, force: true });
+  }
+});
+
+// 11. Crash-resilience: workspace.json recovery from .bak and from durable sessions/*.jsonl
+await test('vault: recovers empty/corrupt workspace.json automatically from sessions/*.jsonl and .bak', () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-vault-recovery-test-'));
+  const dshHome = path.join(tmpRoot, 'dsh_home');
+  const wsDir = path.join(tmpRoot, 'workspace');
+  const projectDir = path.join(wsDir, 'my-secret-app');
+  try {
+    fs.mkdirSync(projectDir, { recursive: true });
+    const encoded = `--${projectDir.replace(/^\//, '').replace(/[^a-zA-Z0-9]/g, '-')}--`;
+    const sessDir = path.join(dshHome, 'sessions', encoded);
+    fs.mkdirSync(sessDir, { recursive: true });
+    fs.writeFileSync(path.join(sessDir, 'session-1111-2222.jsonl'), '{"type":"meta"}\n');
+
+    // Simulate power-loss corrupt workspace.json
+    fs.mkdirSync(path.join(dshHome, 'storages'), { recursive: true });
+    fs.writeFileSync(path.join(dshHome, 'storages', 'workspace.json'), '{truncated');
+
+    const res = recoverWorkspaceJsonIfNeeded(dshHome, wsDir);
+    assert.equal(res.recovered, true);
+    assert.equal(res.source, 'sessions-jsonl');
+    assert.equal(res.workspaces, 1);
+    assert.equal(res.sessions, 1);
+
+    // Backup was created; now corrupt workspace.json again and verify backup restoration
+    assert.equal(backupWorkspaceJsonIfHealthy(dshHome), true);
+    fs.writeFileSync(path.join(dshHome, 'storages', 'workspace.json'), '');
+    const res2 = recoverWorkspaceJsonIfNeeded(dshHome, wsDir);
+    assert.equal(res2.recovered, true);
+    assert.equal(res2.source, 'backup');
+    assert.equal(res2.sessions, 1);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
 

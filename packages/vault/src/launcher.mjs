@@ -13,6 +13,7 @@ import {
   linkActiveWorkspace,
 } from './apfs.mjs';
 import { snapshotLeakSurfaces, diffLeakSurfaces } from './leak-audit.mjs';
+import { recoverWorkspaceJsonIfNeeded, backupWorkspaceJsonIfHealthy } from './workspace-recovery.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = path.resolve(__dirname, '..', '..', '..');
@@ -158,6 +159,18 @@ export async function openVault({
   const sidecarUrl = `http://127.0.0.1:${sidecarPort}`;
   installPrivacyProfile(layout.dshHome, { sidecarUrl });
 
+  // Crash resilience: restore workspace.json from backup or durable sessions/*.jsonl if damaged by power loss
+  const recovery = recoverWorkspaceJsonIfNeeded(layout.dshHome, layout.workspace);
+  if (recovery.recovered) {
+    console.log(`[dsh-vault] Recovered ${recovery.workspaces} workspace(s) and ${recovery.sessions} session(s) from ${recovery.source}!`);
+  }
+
+  // Periodic backup of workspace.json every 30s while vault is open (protects against sudden power loss)
+  const backupTimer = setInterval(() => {
+    backupWorkspaceJsonIfHealthy(layout.dshHome);
+  }, 30_000);
+  backupTimer.unref?.();
+
   // Install runtime AGENTS.md instructions inside workspace (if not already customized)
   const workspaceAgentsMd = path.join(layout.workspace, 'AGENTS.md');
   if (fs.existsSync(AGENTS_MD_TEMPLATE) && !fs.existsSync(workspaceAgentsMd)) {
@@ -173,7 +186,9 @@ export async function openVault({
   const cleanup = (reason) => {
     if (cleanupPromise) return cleanupPromise;
     cleanupPromise = (async () => {
+      clearInterval(backupTimer);
       console.log(`\n[dsh-vault] Shutting down (${reason})...`);
+      backupWorkspaceJsonIfHealthy(layout.dshHome);
 
       if (dshProc && !dshProc.killed) {
         try { dshProc.kill('SIGTERM'); } catch {}

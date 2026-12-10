@@ -47,22 +47,46 @@ func makeVaultMenubarIcon(unlocked: Bool) -> NSImage {
     return img
 }
 
-// MARK: - Persistent Vault Registry (stores paths only, NEVER passphrases)
+// MARK: - Persistent Vault Registry & User Preferences (paths & settings only, NEVER passphrases)
 
 struct VaultRegistry: Codable {
     var vaults: [String]
     var lastSelected: String?
 }
 
+struct UserPrefs: Codable {
+    var ramLimitMB: String = "4096"
+    var diskLimitMB: String = "2048"
+    var autoLockOnSleep: Bool = true
+    var enableSidecar: Bool = true
+    var wrapShellWithRguard: Bool = false
+}
+
 final class VaultStore {
     let configDir: URL
     let fileURL: URL
+    let prefsURL: URL
 
     init() {
         let home = FileManager.default.homeDirectoryForCurrentUser
         self.configDir = home.appendingPathComponent(".config/dsh-vault", isDirectory: true)
         self.fileURL = configDir.appendingPathComponent("vaults.json")
+        self.prefsURL = configDir.appendingPathComponent("prefs.json")
         try? FileManager.default.createDirectory(at: configDir, withIntermediateDirectories: true)
+    }
+
+    func loadPrefs() -> UserPrefs {
+        guard let data = try? Data(contentsOf: prefsURL),
+              let prefs = try? JSONDecoder().decode(UserPrefs.self, from: data) else {
+            return UserPrefs()
+        }
+        return prefs
+    }
+
+    func savePrefs(_ prefs: UserPrefs) {
+        if let data = try? JSONEncoder().encode(prefs) {
+            try? data.write(to: prefsURL, options: .atomic)
+        }
     }
 
     func load() -> VaultRegistry {
@@ -145,11 +169,14 @@ final class VaultController: ObservableObject {
     @Published var vaults: [String] = []
     @Published var selectedVault: String = ""
     @Published var unlockPassphrase: String = ""
-    @Published var ramLimitMB: String = "4096"
-    @Published var diskLimitMB: String = "2048"
-    @Published var autoLockOnSleep: Bool = true
-    @Published var enableSidecar: Bool = true
-    @Published var wrapShellWithRguard: Bool = false
+    @Published var ramLimitMB: String = "4096" { didSet { persistPrefs() } }
+    @Published var diskLimitMB: String = "2048" { didSet { persistPrefs() } }
+    @Published var autoLockOnSleep: Bool = true { didSet { persistPrefs(); onMenuStateChange?() } }
+    @Published var enableSidecar: Bool = true { didSet { persistPrefs() } }
+    @Published var wrapShellWithRguard: Bool = false { didSet { persistPrefs() } }
+    var lastValidRamMB: String = "4096"
+    var lastValidDiskMB: String = "2048"
+    private var isHydratingPrefs = false
 
     // Create Vault fields
     @Published var newVaultName: String = "main"
@@ -175,7 +202,63 @@ final class VaultController: ObservableObject {
     var onHideWindow: (() -> Void)? = nil
 
     init() {
+        loadSavedPrefs()
         reloadVaults()
+    }
+
+    func loadSavedPrefs() {
+        isHydratingPrefs = true
+        let p = store.loadPrefs()
+        ramLimitMB = sanitizePositiveInt(p.ramLimitMB, fallback: "4096")
+        diskLimitMB = sanitizePositiveInt(p.diskLimitMB, fallback: "2048")
+        lastValidRamMB = ramLimitMB
+        lastValidDiskMB = diskLimitMB
+        autoLockOnSleep = p.autoLockOnSleep
+        enableSidecar = p.enableSidecar
+        wrapShellWithRguard = p.wrapShellWithRguard
+        isHydratingPrefs = false
+    }
+
+    func persistPrefs() {
+        guard !isHydratingPrefs else { return }
+        let p = UserPrefs(
+            ramLimitMB: sanitizePositiveInt(ramLimitMB, fallback: lastValidRamMB),
+            diskLimitMB: sanitizePositiveInt(diskLimitMB, fallback: lastValidDiskMB),
+            autoLockOnSleep: autoLockOnSleep,
+            enableSidecar: enableSidecar,
+            wrapShellWithRguard: wrapShellWithRguard
+        )
+        store.savePrefs(p)
+    }
+
+    func sanitizePositiveInt(_ raw: String, fallback: String) -> String {
+        let digits = raw.filter { $0.isNumber }
+        if let val = Int(digits), val >= 64 {
+            return String(min(val, 1_048_576))
+        }
+        return fallback
+    }
+
+    func commitRamLimit() {
+        let clean = sanitizePositiveInt(ramLimitMB, fallback: lastValidRamMB)
+        lastValidRamMB = clean
+        ramLimitMB = clean
+        persistPrefs()
+    }
+
+    func revertRamLimit() {
+        ramLimitMB = lastValidRamMB
+    }
+
+    func commitDiskLimit() {
+        let clean = sanitizePositiveInt(diskLimitMB, fallback: lastValidDiskMB)
+        lastValidDiskMB = clean
+        diskLimitMB = clean
+        persistPrefs()
+    }
+
+    func revertDiskLimit() {
+        diskLimitMB = lastValidDiskMB
     }
 
     func reloadVaults() {
@@ -529,8 +612,13 @@ struct AppLogoBadge: View {
     }
 }
 
+enum InputFocus: Hashable {
+    case passphrase, ramLimit, diskLimit
+}
+
 struct VaultManagerView: View {
     @ObservedObject var vm: VaultController
+    @FocusState private var focusedField: InputFocus?
 
     var body: some View {
         VStack(spacing: 14) {
@@ -568,7 +656,21 @@ struct VaultManagerView: View {
         .padding(.horizontal, 20)
         .padding(.top, 30)
         .padding(.bottom, 16)
-        .frame(width: 500)
+        .frame(width: 540)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            if focusedField != nil {
+                focusedField = nil
+            }
+        }
+        .onChange(of: focusedField) { oldValue, newValue in
+            if oldValue == .ramLimit && newValue != .ramLimit {
+                vm.commitRamLimit()
+            }
+            if oldValue == .diskLimit && newValue != .diskLimit {
+                vm.commitDiskLimit()
+            }
+        }
         .background(
             LinearGradient(
                 colors: [
@@ -682,6 +784,7 @@ struct VaultManagerView: View {
                             SecureField("Enter APFS vault passphrase", text: $vm.unlockPassphrase)
                                 .textFieldStyle(.plain)
                                 .font(.system(size: 13))
+                                .focused($focusedField, equals: .passphrase)
                                 .onSubmit { vm.unlockAndLaunch() }
                                 .disabled(vm.activeVaultName != nil)
                         }
@@ -700,8 +803,24 @@ struct VaultManagerView: View {
             GlassCard {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(spacing: 12) {
-                        limitField(icon: "memorychip", label: "rguard RAM", unit: "MB", text: $vm.ramLimitMB)
-                        limitField(icon: "internaldrive", label: "Disk Write", unit: "MB", text: $vm.diskLimitMB)
+                        limitField(
+                            icon: "memorychip",
+                            label: "rguard RAM Limit",
+                            unit: "MB",
+                            text: $vm.ramLimitMB,
+                            focusTag: .ramLimit,
+                            onCommit: { vm.commitRamLimit(); focusedField = nil },
+                            onRevert: { vm.revertRamLimit(); focusedField = nil }
+                        )
+                        limitField(
+                            icon: "internaldrive",
+                            label: "Disk Write Limit",
+                            unit: "MB",
+                            text: $vm.diskLimitMB,
+                            focusTag: .diskLimit,
+                            onCommit: { vm.commitDiskLimit(); focusedField = nil },
+                            onRevert: { vm.revertDiskLimit(); focusedField = nil }
+                        )
                     }
 
                     Divider().opacity(0.22)
@@ -832,30 +951,56 @@ struct VaultManagerView: View {
         }
     }
 
-    func limitField(icon: String, label: String, unit: String, text: Binding<String>) -> some View {
-        HStack(spacing: 6) {
-            Image(systemName: icon)
-                .font(.system(size: 11.5))
-                .foregroundStyle(.cyan)
-            Text(label)
-                .font(.system(size: 11.5))
-                .foregroundStyle(.secondary)
-            Spacer()
-            TextField("", text: text)
-                .textFieldStyle(.plain)
-                .multilineTextAlignment(.trailing)
-                .font(.system(size: 12, design: .monospaced))
-                .frame(width: 54)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 4)
-                .background(RoundedRectangle(cornerRadius: 6).fill(Color.black.opacity(0.3)))
-            Text(unit)
-                .font(.system(size: 10.5))
-                .foregroundStyle(.secondary)
+    func limitField(
+        icon: String,
+        label: String,
+        unit: String,
+        text: Binding<String>,
+        focusTag: InputFocus,
+        onCommit: @escaping () -> Void,
+        onRevert: @escaping () -> Void
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 5) {
+                Image(systemName: icon)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.cyan)
+                Text(label)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: true, vertical: false)
+                Spacer()
+            }
+            HStack(spacing: 6) {
+                TextField("", text: text)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 13, weight: .medium, design: .monospaced))
+                    .focused($focusedField, equals: focusTag)
+                    .onChange(of: text.wrappedValue) { _, newVal in
+                        let filtered = newVal.filter { $0.isNumber }
+                        if filtered != newVal { text.wrappedValue = filtered }
+                    }
+                    .onSubmit { onCommit() }
+                    .onExitCommand { onRevert() }
+                Text(unit)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 6)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(Color.black.opacity(0.32))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7)
+                            .strokeBorder(focusedField == focusTag ? Color.cyan.opacity(0.65) : Color.white.opacity(0.10), lineWidth: 1)
+                    )
+            )
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
-        .background(RoundedRectangle(cornerRadius: 8).fill(Color.white.opacity(0.04)))
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity)
+        .background(RoundedRectangle(cornerRadius: 9).fill(Color.white.opacity(0.04)))
     }
 
     // MARK: Create Vault Tab
@@ -1055,7 +1200,7 @@ final class DshVaultAppDelegate: NSObject, NSApplicationDelegate {
     func setupWindow() {
         let hosting = NSHostingView(rootView: VaultManagerView(vm: vm))
         window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 500, height: 470),
+            contentRect: NSRect(x: 0, y: 0, width: 540, height: 500),
             styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
