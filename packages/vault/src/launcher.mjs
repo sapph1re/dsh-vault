@@ -156,12 +156,23 @@ export async function openVault({
 
   const leakBefore = snapshotLeakSurfaces();
   const layout = await mountSparsebundle({ bundlePath, mountPoint, passphrase });
+  // Defense-in-depth: scrub passphrase from own process.env right after mounting
+  delete process.env.DSH_VAULT_PASSPHRASE;
   const workspaceLink = linkActiveWorkspace(layout.workspace);
   const sidecarUrl = `http://127.0.0.1:${sidecarPort}`;
   installPrivacyProfile(layout.dshHome, { sidecarUrl });
 
-  // Crash resilience: restore workspace.json from backup or durable sessions/*.jsonl if damaged by power loss
+  // Crash resilience & session integrity pre-flight:
+  // Repairs migrated session header paths, duplicate IDs, and workspace.json invariants before dsh boots.
   const recovery = recoverWorkspaceJsonIfNeeded(layout.dshHome, layout.workspace);
+  if (recovery.integrity?.repaired) {
+    const it = recovery.integrity;
+    console.log(
+      `[dsh-vault] Session integrity pre-flight repaired: ${it.headersRewritten} header(s), ` +
+      `${it.dirsRelocated} relocated dir(s), ${it.duplicatesQuarantined} quarantined duplicate(s)` +
+      `${it.workspaceFixed ? ', workspace.json sanitized' : ''}.`
+    );
+  }
   if (recovery.recovered) {
     console.log(`[dsh-vault] Recovered ${recovery.workspaces} workspace(s) and ${recovery.sessions} session(s) from ${recovery.source}!`);
   }
@@ -228,10 +239,13 @@ export async function openVault({
   process.on('SIGINT', async () => { await cleanup('SIGINT'); process.exit(0); });
   process.on('SIGTERM', async () => { await cleanup('SIGTERM'); process.exit(0); });
 
+  const sanitizedBaseEnv = { ...process.env };
+  delete sanitizedBaseEnv.DSH_VAULT_PASSPHRASE;
+
   if (enableSidecar) {
     sidecarProc = spawn(process.execPath, [SIDECAR_ENTRY], {
       env: {
-        ...process.env,
+        ...sanitizedBaseEnv,
         DSH_VAULT_SIDECAR_PORT: String(sidecarPort),
         DSH_VAULT_STATE_DIR: layout.sidecar,
         DSH_VAULT_WORKSPACE: layout.workspace,
@@ -257,11 +271,11 @@ export async function openVault({
       '--sidecar-url', sidecarUrl,
       ...(lockOnSleep ? [] : ['--no-lock-on-sleep']),
     ];
-    menubarProc = spawn(MENUBAR_BIN, mbArgs, { stdio: 'ignore' });
+    menubarProc = spawn(MENUBAR_BIN, mbArgs, { env: sanitizedBaseEnv, stdio: 'ignore' });
   }
 
   const childEnv = {
-    ...process.env,
+    ...sanitizedBaseEnv,
     DSH_HOME: layout.dshHome,
     TMPDIR: layout.tmp,
     TEMP: layout.tmp,

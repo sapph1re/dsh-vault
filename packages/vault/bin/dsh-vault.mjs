@@ -10,9 +10,15 @@ import { initVault, openVault, REPO_ROOT } from '../src/launcher.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
+let envPassphraseUsed = false;
+
 function promptPassphrase(promptText) {
   if (process.env.DSH_VAULT_PASSPHRASE) {
-    return Promise.resolve(process.env.DSH_VAULT_PASSPHRASE);
+    const pass = process.env.DSH_VAULT_PASSPHRASE;
+    // Scrub immediately so no child process (sidecar, DeepSeek Harness, agents) ever inherits the passphrase!
+    delete process.env.DSH_VAULT_PASSPHRASE;
+    envPassphraseUsed = true;
+    return Promise.resolve(pass);
   }
   return new Promise((resolve) => {
     const rl = readline.createInterface({ input: process.stdin, output: process.stderr });
@@ -102,7 +108,7 @@ async function main() {
     if (!target) throw new Error('Usage: dsh-vault init <vault-path>');
     const pass1 = await promptPassphrase('Enter new vault passphrase: ');
     if (pass1.length < 8) throw new Error('Passphrase must be at least 8 characters.');
-    if (!process.env.DSH_VAULT_PASSPHRASE) {
+    if (!envPassphraseUsed) {
       const pass2 = await promptPassphrase('Confirm vault passphrase: ');
       if (pass1 !== pass2) throw new Error('Passphrases do not match.');
     }

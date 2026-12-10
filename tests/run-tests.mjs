@@ -3,14 +3,21 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 
 import { createSidecarServer } from '../packages/sidecar/src/index.mjs';
 import { runConfigAudit, parseTopLevelEntries } from '../packages/upgrade-audit/src/audit-config.mjs';
 import { resolveDshInstallation } from '../packages/vault/src/dsh-paths.mjs';
 import { snapshotLeakSurfaces, diffLeakSurfaces } from '../packages/vault/src/leak-audit.mjs';
-import { recoverWorkspaceJsonIfNeeded, backupWorkspaceJsonIfHealthy } from '../packages/vault/src/workspace-recovery.mjs';
+import {
+  recoverWorkspaceJsonIfNeeded,
+  backupWorkspaceJsonIfHealthy,
+  repairSessionStoreIntegrity,
+  projectKey,
+  readSessionLogHeader,
+} from '../packages/vault/src/workspace-recovery.mjs';
 import {
   createSparsebundle,
   mountSparsebundle,
@@ -531,6 +538,172 @@ await test('rguard (macOS): transparent bin/shims/bash intercepts `bash -c` RAM 
   assert.equal(res.status, 137, `Expected exit 137 from bash shim, got ${res.status}; stderr=${res.stderr}`);
   assert.ok(res.stderr.includes('[RESOURCE_GUARD_KILLED]'));
   assert.ok(res.stderr.includes('memory_limit_exceeded'));
+});
+
+// 13. Session store integrity repair: migrated Zstd headers, double-prefixed folder names, and duplicates!
+await test('vault: repairs migrated Zstd sessions (mismatched cwd/id & duplicates) and passes real dsh boot', async () => {
+  if (typeof zlib.zstdCompressSync !== 'function') return 'SKIP';
+  const tmpRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-vault-integrity-test-')));
+  const dshHome = path.join(tmpRoot, 'dsh_home');
+  const sidecarDir = path.join(tmpRoot, 'sidecar');
+  const wsDir = path.join(tmpRoot, 'workspace');
+  const secDir = path.join(wsDir, 'security');
+
+  const makeZstdSession = (headerObj, extraEvent = { type: 'note', text: 'preserved-payload' }) => {
+    const f0 = zlib.zstdCompressSync(Buffer.from(JSON.stringify(headerObj) + '\n', 'utf8'));
+    const f1 = zlib.zstdCompressSync(Buffer.from(JSON.stringify(extraEvent) + '\n', 'utf8'));
+    return Buffer.concat([f0, f1]);
+  };
+
+  try {
+    fs.mkdirSync(secDir, { recursive: true });
+    fs.mkdirSync(sidecarDir, { recursive: true });
+    fs.mkdirSync(path.join(dshHome, 'storages'), { recursive: true });
+
+    const vaultProjKey = projectKey(secDir);
+    const id1 = 'session-7998d13e-850f-44e5-9fd0-fe30cfc08c6b';
+    const id2 = 'session-0da94943-70a0-4044-8c45-03da3768e704';
+
+    // Broken session 1: migrated into vault project folder with OLD cwd + double-prefixed dir name!
+    const badDir1 = path.join(dshHome, 'sessions', vaultProjKey, `session-${id1}`);
+    fs.mkdirSync(badDir1, { recursive: true });
+    fs.writeFileSync(
+      path.join(badDir1, 'session.v4.jsonl.zstd'),
+      makeZstdSession({
+        type: 'session',
+        version: 4,
+        id: id1,
+        createdAt: 1796103142666,
+        cwd: '/Users/old-host/Documents/workspace/work/security',
+        isSeeded: false,
+        delegationDepth: 0,
+        agentPreset: 'standard',
+      })
+    );
+
+    // Broken session 2: duplicate id2 in BOTH old project folder and vault project folder!
+    const goodDir2 = path.join(dshHome, 'sessions', vaultProjKey, id2);
+    fs.mkdirSync(goodDir2, { recursive: true });
+    fs.writeFileSync(
+      path.join(goodDir2, 'session.v4.jsonl.zstd'),
+      makeZstdSession({
+        type: 'session',
+        version: 4,
+        id: id2,
+        createdAt: 1796103142999,
+        cwd: secDir,
+        isSeeded: false,
+        delegationDepth: 0,
+        agentPreset: 'standard',
+      })
+    );
+    const dupDir2 = path.join(dshHome, 'sessions', '--Users-old-host-security--', id2);
+    fs.mkdirSync(dupDir2, { recursive: true });
+    fs.writeFileSync(
+      path.join(dupDir2, 'session.v4.jsonl.zstd'),
+      makeZstdSession({
+        type: 'session',
+        version: 4,
+        id: id2,
+        createdAt: 1796103142999,
+        cwd: '/Users/old-host/security',
+        isSeeded: false,
+        delegationDepth: 0,
+        agentPreset: 'standard',
+      })
+    );
+
+    // workspace.json referencing the double-prefixed id1 + id2
+    fs.writeFileSync(
+      path.join(dshHome, 'storages', 'workspace.json'),
+      JSON.stringify({
+        unit: { name: 'workspace', version: 2 },
+        global: {
+          initialized: true,
+          defaultWorkspaceId: 'ws-sec',
+          workspaceIds: ['ws-sec'],
+          archivedSessionIds: [],
+          pinnedSessionIds: [],
+        },
+        tables: {
+          workspaces: {
+            'ws-sec': {
+              path: secDir,
+              title: 'security',
+              sessionIds: [`session-${id1}`, id2],
+              createdAt: '2026-12-10T07:40:37.828Z',
+              updatedAt: '2026-12-10T08:05:00.000Z',
+            },
+          },
+        },
+      }, null, 2)
+    );
+
+    const report = repairSessionStoreIntegrity(dshHome, wsDir);
+    assert.equal(report.repaired, true);
+    assert.equal(report.headersRewritten, 1);
+    assert.equal(report.dirsRelocated, 1);
+    assert.equal(report.duplicatesQuarantined, 1);
+    assert.equal(report.workspaceFixed, true);
+
+    // Verify relocated session 1 has updated header.cwd AND intact frame 1 payload!
+    const repairedPath1 = path.join(dshHome, 'sessions', vaultProjKey, id1, 'session.v4.jsonl.zstd');
+    assert.ok(fs.existsSync(repairedPath1));
+    const parsed1 = readSessionLogHeader(repairedPath1);
+    assert.equal(parsed1.header.id, id1);
+    assert.equal(parsed1.header.cwd, secDir);
+    const rawRepaired = fs.readFileSync(repairedPath1);
+    const frame1Text = zlib.zstdDecompressSync(rawRepaired.subarray(parsed1.frame0End)).toString('utf8');
+    assert.ok(frame1Text.includes('preserved-payload'), 'Event frame 1 must survive lossless header rewrite!');
+
+    // Verify duplicate was quarantined (NOT deleted)
+    assert.ok(fs.existsSync(path.join(sidecarDir, 'quarantined-sessions')));
+
+    // Verify workspace.json remapped `session-session-...` -> `session-...`
+    const wsAfter = JSON.parse(fs.readFileSync(path.join(dshHome, 'storages', 'workspace.json'), 'utf8'));
+    assert.deepEqual(wsAfter.tables.workspaces['ws-sec'].sessionIds, [id1, id2]);
+
+    // If real DeepSeek Harness CLI is installed locally, verify `dsh --profile web` boots with 0 WorkspaceRegistry errors!
+    const dsh = resolveDshInstallation();
+    if (dsh.cliBin) {
+      fs.mkdirSync(path.join(dshHome, 'profiles', 'web'), { recursive: true });
+      fs.copyFileSync(
+        path.join(REPO_ROOT, 'profiles', 'privacy-hardening.patch.yml'),
+        path.join(dshHome, 'profiles', 'web', 'cordis.patch.yml')
+      );
+      const stderrChunks = [];
+      const stdoutChunks = [];
+      await new Promise((resolve) => {
+        const proc = spawn(dsh.cliBin, ['--profile', 'web', '--port', '0', '--no-open'], {
+          env: { ...process.env, DSH_HOME: dshHome },
+        });
+        proc.stdout.on('data', (d) => {
+          stdoutChunks.push(d.toString());
+          if (stdoutChunks.join('').includes('dsh web:')) {
+            setTimeout(() => proc.kill('SIGTERM'), 500);
+          }
+        });
+        proc.stderr.on('data', (d) => stderrChunks.push(d.toString()));
+        const timer = setTimeout(() => proc.kill('SIGKILL'), 8000);
+        proc.on('exit', () => { clearTimeout(timer); resolve(); });
+      });
+      const errOut = stderrChunks.join('');
+      assert.ok(stdoutChunks.join('').includes('dsh web:'), `Expected dsh web boot; stderr=${errOut}`);
+      assert.ok(!errOut.includes('workspace (@deepseek-ai/dsh-workspace)'), `WorkspaceRegistry must activate cleanly! stderr=${errOut}`);
+      assert.ok(!errOut.includes('did not activate'), `Expected 0 failed plugin activations; stderr=${errOut}`);
+    }
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+// 14. Security: DSH_VAULT_PASSPHRASE is scrubbed from child process environments
+await test('security: launcher & CLI scrub DSH_VAULT_PASSPHRASE before spawning children', () => {
+  const cliSrc = fs.readFileSync(path.join(REPO_ROOT, 'packages', 'vault', 'bin', 'dsh-vault.mjs'), 'utf8');
+  const launcherSrc = fs.readFileSync(path.join(REPO_ROOT, 'packages', 'vault', 'src', 'launcher.mjs'), 'utf8');
+  assert.ok(cliSrc.includes('delete process.env.DSH_VAULT_PASSPHRASE'));
+  assert.ok(launcherSrc.includes('delete sanitizedBaseEnv.DSH_VAULT_PASSPHRASE'));
+  assert.ok(!launcherSrc.includes('env: {\n        ...process.env,'));
 });
 
 console.log(`\nSummary: ${passed} passed, ${skipped} skipped.`);
