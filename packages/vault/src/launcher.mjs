@@ -20,6 +20,7 @@ export const REPO_ROOT = path.resolve(__dirname, '..', '..', '..');
 const PRIVACY_PATCH_PATH = path.join(REPO_ROOT, 'profiles', 'privacy-hardening.patch.yml');
 const AGENTS_MD_TEMPLATE = path.join(REPO_ROOT, 'profiles', 'dsh-vault-AGENTS.md');
 const RGUARD_BIN = path.join(REPO_ROOT, 'bin', 'rguard');
+const RGUARD_WATCHDOG_BIN = path.join(REPO_ROOT, 'bin', 'rguard-watchdog');
 const RGUARD_SHIMS_DIR = path.join(REPO_ROOT, 'bin', 'shims');
 const MENUBAR_BIN = path.join(REPO_ROOT, 'bin', 'dsh-vault-menubar');
 const SIDECAR_ENTRY = path.join(REPO_ROOT, 'packages', 'sidecar', 'src', 'index.mjs');
@@ -139,9 +140,11 @@ export async function openVault({
   enableMenubar = true,
   lockOnSleep = true,
   guardAgentBash = true,
+  enableWatchdog = true,
   sidecarPort = 43118,
   maxMemMB = 4096,
   maxDiskWriteMB = 2048,
+  allowMaxGB = 24,
 }) {
   const bundlePath = normalizeBundlePath(vaultPath);
   const mountPoint = computeMountPoint(bundlePath);
@@ -192,6 +195,7 @@ export async function openVault({
 
   let sidecarProc = null;
   let menubarProc = null;
+  let watchdogProc = null;
   let dshProc = null;
   let cleanupPromise = null;
 
@@ -202,6 +206,9 @@ export async function openVault({
       console.log(`\n[dsh-vault] Shutting down (${reason})...`);
       backupWorkspaceJsonIfHealthy(layout.dshHome);
 
+      if (watchdogProc && !watchdogProc.killed) {
+        try { watchdogProc.kill('SIGTERM'); } catch {}
+      }
       if (dshProc && !dshProc.killed) {
         try { dshProc.kill('SIGTERM'); } catch {}
       }
@@ -274,6 +281,9 @@ export async function openVault({
     menubarProc = spawn(MENUBAR_BIN, mbArgs, { env: sanitizedBaseEnv, stdio: 'ignore' });
   }
 
+  const allowDir = path.join(layout.sidecar, 'ram-allow');
+  fs.mkdirSync(allowDir, { recursive: true, mode: 0o700 });
+
   const childEnv = {
     ...sanitizedBaseEnv,
     DSH_HOME: layout.dshHome,
@@ -285,9 +295,12 @@ export async function openVault({
     DSH_PRODUCT_ANALYTICS_OTLP_URL: '',
     DSH_VAULT_MOUNT: mountPoint,
     DSH_VAULT_WORKSPACE: layout.workspace,
+    DSH_VAULT_STATE_DIR: layout.sidecar,
     DSH_VAULT_SIDECAR_URL: sidecarUrl,
     RGUARD_MAX_MEM_MB: String(maxMemMB),
     RGUARD_MAX_DISK_WRITE_MB: String(maxDiskWriteMB),
+    RGUARD_ALLOW_DIR: allowDir,
+    RGUARD_ALLOW_MAX_GB: String(allowMaxGB),
     RGUARD_TELEMETRY_URL: `${sidecarUrl}/api/rguard/event`,
   };
   if (fs.existsSync(RGUARD_BIN)) {
@@ -313,6 +326,23 @@ export async function openVault({
       ['--profile', 'web', '--patch', PRIVACY_PATCH_PATH],
       { env: childEnv, stdio: 'inherit', cwd: layout.workspace }
     );
+  }
+
+  // Start whole-tree RAM watchdog (covers bash, Python, MCP servers, browsers, Electron helpers, & ram-allow units)
+  if (enableWatchdog && process.platform === 'darwin' && dshProc.pid && fs.existsSync(RGUARD_WATCHDOG_BIN)) {
+    const wdArgs = [
+      '--root-pid', String(dshProc.pid),
+      '--term-mb', String(maxMemMB),
+      '--allow-dir', allowDir,
+      '--allow-max-gb', String(allowMaxGB),
+      ...(enableSidecar ? ['--telemetry-url', sidecarUrl] : []),
+    ];
+    watchdogProc = spawn(RGUARD_WATCHDOG_BIN, wdArgs, {
+      env: sanitizedBaseEnv,
+      stdio: ['ignore', 'ignore', 'pipe'],
+    });
+    watchdogProc.stderr.on('data', (d) => process.stderr.write(d));
+    console.log(`[dsh-vault] Whole-tree RAM watchdog active (pid ${watchdogProc.pid}, root ${dshProc.pid}, term ${maxMemMB} MB, ram-allow cap ${allowMaxGB} GB).`);
   }
 
   await new Promise((resolve) => {

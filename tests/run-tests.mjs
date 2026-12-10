@@ -706,4 +706,188 @@ await test('security: launcher & CLI scrub DSH_VAULT_PASSPHRASE before spawning 
   assert.ok(!launcherSrc.includes('env: {\n        ...process.env,'));
 });
 
+// 15. Whole-tree RAM watchdog (macOS): recursive culprit isolation kills runaway grandchild while parent survives + pushes live telemetry & directive to sidecar
+await test('watchdog (macOS): recursive culprit isolation kills runaway child, keeps root alive, and updates MCP rguard_status', async () => {
+  const watchdogBin = path.join(REPO_ROOT, 'bin', 'rguard-watchdog');
+  if (process.platform !== 'darwin' || !fs.existsSync(watchdogBin)) return 'SKIP';
+
+  const tmpState = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-vault-wd-test-'));
+  const sidecar = createSidecarServer({ port: 0, stateDir: tmpState });
+  const port = await sidecar.start();
+  const base = `http://127.0.0.1:${port}`;
+
+  // Root process spawns a runaway child that allocates 110 MB, then waits and prints child's exit code
+  const rootProc = spawn('python3', [
+    '-u', '-c',
+    `import subprocess, sys, time
+c = subprocess.Popen([sys.executable, "-c", "import time; b = bytearray(115*1024*1024); time.sleep(15)"])
+print(f"CHILD:{c.pid}", flush=True)
+rc = c.wait()
+print(f"CHILD_EXITED:{rc}", flush=True)
+time.sleep(5)
+`,
+  ], { stdio: ['ignore', 'pipe', 'pipe'] });
+
+  let rootOut = '';
+  let childExitedCode = null;
+  rootProc.stdout.on('data', (d) => {
+    rootOut += d.toString();
+    const m = /CHILD_EXITED:(-?\d+)/.exec(rootOut);
+    if (m) childExitedCode = Number(m[1]);
+  });
+
+  const wdProc = spawn(watchdogBin, [
+    '--root-pid', String(rootProc.pid),
+    '--warn-mb', '35',
+    '--term-mb', '65',
+    '--kill-mb', '250',
+    '--interval-ms', '150',
+    '--term-grace-s', '1',
+    '--child-share', '0.55',
+    '--telemetry-url', base,
+    '--no-notify',
+  ], { stdio: ['ignore', 'ignore', 'pipe'] });
+
+  try {
+    const deadline = Date.now() + 8000;
+    while (childExitedCode === null && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    assert.ok(childExitedCode !== null && childExitedCode !== 0, `Expected watchdog to kill runaway child; rootOut=${rootOut}`);
+    assert.equal(rootProc.exitCode, null, 'Root host process must survive culprit isolation!');
+
+    // Wait briefly for async telemetry POST to land in sidecar
+    await new Promise((r) => setTimeout(r, 350));
+    const mcp = async (name, args = {}) => {
+      const r = await fetch(`${base}/mcp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+      });
+      return JSON.parse((await r.json()).result.content[0].text);
+    };
+    const status = await mcp('rguard_status');
+    assert.ok(status.watchdog, 'Expected live watchdog snapshot in rguard_status');
+    assert.equal(status.watchdog.root_pid, rootProc.pid);
+    assert.ok(status.kills.some((k) => k.source === 'watchdog'), `Expected watchdog kill in rguard_status; got ${JSON.stringify(status.kills)}`);
+
+    const dirs = await mcp('copilot_poll_directives', { session_id: 'default' });
+    assert.ok(dirs.directives.some((d) => d.kind === 'resource_guard_kill'), 'Expected watchdog kill directive queued for agent');
+  } finally {
+    try { wdProc.kill('SIGTERM'); } catch {}
+    try { rootProc.kill('SIGKILL'); } catch {}
+    await sidecar.stop();
+    fs.rmSync(tmpState, { recursive: true, force: true });
+  }
+});
+
+// 16. ram-allow (macOS): carves heavy command out of main tree & bash shim, and still enforces its own ceiling!
+await test('watchdog + ram-allow (macOS): carves allowed job out of default limit and enforces per-unit limit', async () => {
+  const watchdogBin = path.join(REPO_ROOT, 'bin', 'rguard-watchdog');
+  const ramAllowBin = path.join(REPO_ROOT, 'bin', 'ram-allow');
+  const bashShim = path.join(REPO_ROOT, 'bin', 'shims', 'bash');
+  if (process.platform !== 'darwin' || !fs.existsSync(watchdogBin) || !fs.existsSync(ramAllowBin)) return 'SKIP';
+
+  const tmpState = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-vault-allow-test-'));
+  const allowDir = path.join(tmpState, 'ram-allow');
+  fs.mkdirSync(allowDir, { recursive: true });
+  const sidecar = createSidecarServer({ port: 0, stateDir: tmpState });
+  const port = await sidecar.start();
+  const base = `http://127.0.0.1:${port}`;
+
+  // Test A: bash shim (40 MB limit) + watchdog (55 MB main limit) must NOT kill a 90 MB job wrapped in `ram-allow 0.25` (256 MB)!
+  const rootA = spawn(bashShim, [
+    '-c',
+    `"${ramAllowBin}" 0.25 --note "legit heavy job" -- python3 -c "import time; b = bytearray(90*1024*1024); time.sleep(1.5); print('ALLOWED_OK')"`,
+  ], {
+    env: {
+      ...process.env,
+      RGUARD_MAX_MEM_MB: '40',
+      RGUARD_POLL_MS: '100',
+      RGUARD_ALLOW_DIR: allowDir,
+      RGUARD_ALLOW_MAX_GB: '4',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let outA = '';
+  let errA = '';
+  rootA.stdout.on('data', (d) => { outA += d.toString(); });
+  rootA.stderr.on('data', (d) => { errA += d.toString(); });
+
+  const wdA = spawn(watchdogBin, [
+    '--root-pid', String(rootA.pid),
+    '--warn-mb', '35',
+    '--term-mb', '55',
+    '--kill-mb', '200',
+    '--interval-ms', '150',
+    '--allow-dir', allowDir,
+    '--allow-max-gb', '4',
+    '--telemetry-url', base,
+    '--no-notify',
+  ], { stdio: ['ignore', 'ignore', 'pipe'] });
+
+  let sawAllowedUnit = false;
+  try {
+    const codeA = await new Promise((resolve) => {
+      const poll = setInterval(async () => {
+        try {
+          const st = await (await fetch(`${base}/api/state`)).json();
+          if (st.rguard?.watchdog?.allowed_units?.some((u) => u.note === 'legit heavy job')) {
+            sawAllowedUnit = true;
+          }
+        } catch {}
+      }, 150);
+      rootA.on('exit', (code) => { clearInterval(poll); resolve(code); });
+    });
+    assert.equal(codeA, 0, `Expected allowed 90MB job to exit 0; code=${codeA}, err=${errA}`);
+    assert.ok(outA.includes('ALLOWED_OK'), `Expected ALLOWED_OK in stdout; got ${outA}`);
+    assert.ok(sawAllowedUnit, 'Expected watchdog telemetry to report active ram-allow unit');
+  } finally {
+    try { wdA.kill('SIGTERM'); } catch {}
+    try { rootA.kill('SIGKILL'); } catch {}
+  }
+
+  // Test B: `ram-allow 0.05` (~51 MB) job that allocates 105 MB MUST be killed by watchdog!
+  const rootB = spawn('python3', [
+    '-u', '-c',
+    `import subprocess, sys
+c = subprocess.Popen(["${ramAllowBin}", "0.05", "--note", "over-allow", "--", sys.executable, "-c", "import time; b = bytearray(105*1024*1024); time.sleep(15)"])
+print("RC:", c.wait(), flush=True)
+`,
+  ], {
+    env: { ...process.env, RGUARD_ALLOW_DIR: allowDir, RGUARD_ALLOW_MAX_GB: '4' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let outB = '';
+  rootB.stdout.on('data', (d) => { outB += d.toString(); });
+
+  const wdB = spawn(watchdogBin, [
+    '--root-pid', String(rootB.pid),
+    '--warn-mb', '500',
+    '--term-mb', '1000',
+    '--kill-mb', '1500',
+    '--interval-ms', '150',
+    '--term-grace-s', '1',
+    '--allow-dir', allowDir,
+    '--allow-max-gb', '4',
+    '--telemetry-url', base,
+    '--no-notify',
+  ], { stdio: ['ignore', 'ignore', 'pipe'] });
+
+  try {
+    const codeB = await new Promise((resolve) => {
+      const t = setTimeout(() => resolve('timeout'), 8000);
+      rootB.on('exit', (c) => { clearTimeout(t); resolve(c); });
+    });
+    assert.equal(codeB, 0, `Root B should finish after allowed child is killed; outB=${outB}`);
+    const m = /RC:\s*(-?\d+)/.exec(outB);
+    assert.ok(m && Number(m[1]) !== 0, `Expected over-limit ram-allow child to be killed; outB=${outB}`);
+  } finally {
+    try { wdB.kill('SIGTERM'); } catch {}
+    try { rootB.kill('SIGKILL'); } catch {}
+    await sidecar.stop();
+    fs.rmSync(tmpState, { recursive: true, force: true });
+  }
+});
+
 console.log(`\nSummary: ${passed} passed, ${skipped} skipped.`);

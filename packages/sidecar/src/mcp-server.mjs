@@ -147,7 +147,8 @@ export function createMcpHandler({ wakeups, copilot, sessions, rguardMetrics, na
     },
     {
       name: 'rguard_status',
-      description: 'Inspect recent macOS resource-guard samples and kill events (phys_footprint RAM, disk writes, CPU).',
+      description:
+        'Inspect live whole-tree RAM watchdog status (phys_footprint, macOS memory pressure, top processes, active ram-allow units), per-command rguard samples, warnings, and kill events.',
       inputSchema: { type: 'object', properties: {} },
     },
     {

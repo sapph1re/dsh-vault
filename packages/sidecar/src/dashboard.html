@@ -125,11 +125,19 @@
 
   <section id="tab-resources" class="hidden">
     <div class="card">
-      <h3>Live Process Tree Samples</h3>
+      <h3>Whole-Tree RAM Watchdog</h3>
+      <div id="rguard-watchdog" class="muted">Waiting for watchdog telemetry…</div>
+    </div>
+    <div class="card">
+      <h3>Active ram-allow Units</h3>
+      <div id="rguard-allows" class="muted">No active ram-allow overrides. Use <code>ram-allow &lt;GB&gt; -- &lt;cmd&gt;</code> for heavy jobs.</div>
+    </div>
+    <div class="card">
+      <h3>Guarded Command Samples</h3>
       <div id="rguard-samples" class="muted">No active guarded commands yet.</div>
     </div>
     <div class="card">
-      <h3>Resource Guard Kills</h3>
+      <h3>Resource Guard Kills &amp; Warnings</h3>
       <div id="rguard-kills" class="muted">0 kills — host clean.</div>
     </div>
   </section>
@@ -305,7 +313,56 @@
         `).join('');
       }
 
-      // Resources
+      // Resources — Whole-Tree Watchdog
+      const wdEl = document.getElementById('rguard-watchdog');
+      const alEl = document.getElementById('rguard-allows');
+      const wd = state.rguard.watchdog;
+      if (!wd) {
+        wdEl.innerHTML = '<div class="muted">Whole-tree watchdog inactive or starting…</div>';
+        alEl.innerHTML = '<div class="muted">No active ram-allow overrides.</div>';
+      } else {
+        const termMb = (wd.thresholds && wd.thresholds.term_mb) || 4096;
+        const pct = Math.min(100, Math.round((wd.tree_mem_mb / termMb) * 100));
+        const tierCls = wd.tier === 'ok' ? 'ok' : (wd.tier === 'warn' ? 'warn' : 'danger');
+        const pressCls = wd.pressure_level >= 4 ? 'danger' : (wd.pressure_level >= 2 ? 'warn' : 'ok');
+        const barColor = wd.tier === 'ok' ? '#22c55e' : (wd.tier === 'warn' ? '#eab308' : '#ef4444');
+        const topHtml = (wd.top_procs || []).map((p) =>
+          `<div class="list-item"><span class="mono">${esc(p.name)} <span class="muted">(${p.pid})</span></span><span class="mono">${p.mem_mb} MB</span></div>`
+        ).join('');
+        wdEl.innerHTML = `
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+            <div>
+              <strong>${wd.tree_mem_mb} MB</strong> <span class="muted">/ ${termMb} MB · ${wd.proc_count} proc(s)</span>
+            </div>
+            <div style="display:flex;gap:6px;">
+              <span class="pill ${tierCls}">${esc(wd.tier)}</span>
+              <span class="pill ${pressCls}">pressure: ${esc(wd.pressure_label || wd.pressure_level)}</span>
+            </div>
+          </div>
+          <div style="height:6px;background:#11141c;border-radius:999px;overflow:hidden;margin-bottom:8px;">
+            <div style="height:100%;width:${pct}%;background:${barColor};transition:width 0.3s;"></div>
+          </div>
+          <div class="muted" style="margin-bottom:6px;">Warn ${wd.thresholds?.warn_mb} MB · Term ${termMb} MB · Kill ${wd.thresholds?.kill_mb} MB · Growth +${wd.thresholds?.growth_mb} MB/${wd.thresholds?.growth_window_s}s</div>
+          ${topHtml || '<div class="muted">No processes sampled.</div>'}
+        `;
+        const allows = wd.allowed_units || [];
+        if (!allows.length) {
+          alEl.innerHTML = '<div class="muted">No active ram-allow overrides. Use <code>ram-allow &lt;GB&gt; -- &lt;cmd&gt;</code> for heavy jobs.</div>';
+        } else {
+          alEl.innerHTML = allows.map((u) => `
+            <div class="list-item">
+              <div>
+                <span class="pill ok">allow ${u.limit_gb} GB</span>
+                <strong class="mono">${esc(u.name)}</strong> <span class="muted">(pid ${u.pid}, ${u.proc_count} proc)</span>
+                ${u.note ? `<div class="muted">${esc(u.note)}</div>` : ''}
+              </div>
+              <span class="mono">${u.mem_mb} MB</span>
+            </div>
+          `).join('');
+        }
+      }
+
+      // Resources — Per-command samples & Kills/Warnings
       const sEl = document.getElementById('rguard-samples');
       if (!state.rguard.samples.length) {
         sEl.innerHTML = '<div class="muted">No recent guarded command samples.</div>';
@@ -320,15 +377,20 @@
         `).join('');
       }
       const kEl = document.getElementById('rguard-kills');
-      if (!state.rguard.kills.length) {
+      const incidents = [
+        ...(state.rguard.kills || []).map((x) => ({ ...x, _sev: 'danger' })),
+        ...(state.rguard.warnings || []).map((x) => ({ ...x, _sev: 'warn' })),
+      ].sort((a, b) => String(b.at || '').localeCompare(String(a.at || '')));
+      if (!incidents.length) {
         kEl.innerHTML = '<div class="muted">0 kills — host clean.</div>';
       } else {
-        kEl.innerHTML = state.rguard.kills.slice(0, 8).map((k) => `
+        kEl.innerHTML = incidents.slice(0, 10).map((k) => `
           <div class="list-item">
             <div>
-              <span class="pill danger">${esc(k.reason)}</span>
+              <span class="pill ${k._sev}">${esc(k.reason)}</span>
+              ${k.source ? `<span class="pill">${esc(k.source)}</span>` : ''}
               <div class="mono" style="margin-top:4px;">${esc(k.offender)}</div>
-              <div class="muted">${esc(k.command)}</div>
+              <div class="muted">${esc(k.command)}${k.mem_mb != null ? ` · ${k.mem_mb} MB` : ''}</div>
             </div>
           </div>
         `).join('');

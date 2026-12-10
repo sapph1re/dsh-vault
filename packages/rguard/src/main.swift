@@ -9,6 +9,11 @@ func proc_listchildpids(_ ppid: pid_t, _ buffer: UnsafeMutableRawPointer?, _ buf
 @_silgen_name("proc_name")
 func proc_name(_ pid: pid_t, _ buffer: UnsafeMutableRawPointer?, _ buffersize: UInt32) -> Int32
 
+@_silgen_name("proc_pidinfo")
+func proc_pidinfo(_ pid: pid_t, _ flavor: Int32, _ arg: UInt64, _ buffer: UnsafeMutableRawPointer?, _ buffersize: Int32) -> Int32
+
+private let PROC_PIDTBSDINFO_FLAVOR: Int32 = 3
+
 // MARK: - Configuration
 
 struct GuardConfig {
@@ -172,7 +177,28 @@ func getDirectChildren(of ppid: pid_t) -> [pid_t] {
     return Array(pids.prefix(actualCount)).filter { $0 > 0 }
 }
 
+private struct AllowFileRecord: Decodable {
+    let pid: Int32
+    let start_sec: UInt64
+    let start_usec: UInt64
+}
+
+func isAllowedProcess(_ pid: pid_t, allowDir: String?) -> Bool {
+    guard let dir = allowDir, !dir.isEmpty else { return false }
+    let filePath = (dir as NSString).appendingPathComponent("\(pid).json")
+    guard let data = try? Data(contentsOf: URL(fileURLWithPath: filePath)),
+          let rec = try? JSONDecoder().decode(AllowFileRecord.self, from: data),
+          rec.pid == pid else {
+        return false
+    }
+    var bsd = proc_bsdinfo()
+    let sz = Int32(MemoryLayout<proc_bsdinfo>.size)
+    guard proc_pidinfo(pid, PROC_PIDTBSDINFO_FLAVOR, 0, &bsd, sz) == sz else { return false }
+    return bsd.pbi_start_tvsec == rec.start_sec && bsd.pbi_start_tvusec == rec.start_usec
+}
+
 func collectDescendantPids(root: pid_t) -> [pid_t] {
+    let allowDir = ProcessInfo.processInfo.environment["RGUARD_ALLOW_DIR"]
     var visited = Set<pid_t>()
     var queue: [pid_t] = [root]
     var result: [pid_t] = []
@@ -180,6 +206,8 @@ func collectDescendantPids(root: pid_t) -> [pid_t] {
         let cur = queue.removeFirst()
         if visited.contains(cur) { continue }
         visited.insert(cur)
+        // Carve out subtrees explicitly granted their own ceiling via `ram-allow` (guarded by rguard-watchdog)
+        if isAllowedProcess(cur, allowDir: allowDir) { continue }
         result.append(cur)
         for child in getDirectChildren(of: cur) {
             if !visited.contains(child) {

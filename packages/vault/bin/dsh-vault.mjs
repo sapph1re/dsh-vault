@@ -95,10 +95,14 @@ async function main() {
   if (cmd === 'status') {
     const dsh = resolveDshInstallation();
     const rguardPath = path.join(REPO_ROOT, 'bin', 'rguard');
+    const watchdogPath = path.join(REPO_ROOT, 'bin', 'rguard-watchdog');
+    const ramAllowPath = path.join(REPO_ROOT, 'bin', 'ram-allow');
     const mounted = listMountedVaults();
     console.log('DeepSeek Harness.app:', dsh.exists ? `${dsh.appPath} (v${dsh.version || '?'})` : 'NOT FOUND');
     console.log('Bundled dsh CLI:     ', dsh.cliBin || 'NOT FOUND');
     console.log('Native rguard binary:', fs.existsSync(rguardPath) ? rguardPath : 'NOT BUILT (run ./scripts/build-rguard.sh)');
+    console.log('Whole-tree watchdog: ', fs.existsSync(watchdogPath) ? watchdogPath : 'NOT BUILT');
+    console.log('ram-allow helper:    ', fs.existsSync(ramAllowPath) ? ramAllowPath : 'NOT BUILT');
     console.log('Mounted vaults:      ', mounted.length ? mounted.join(', ') : 'none (all locked)');
     return;
   }
@@ -133,9 +137,11 @@ async function main() {
       enableMenubar: !flags['no-menubar'],
       lockOnSleep: !flags['no-lock-on-sleep'],
       guardAgentBash: !flags['no-rguard-bash'],
+      enableWatchdog: !flags['no-watchdog'],
       sidecarPort: Number(flags.port || 43118),
       maxMemMB: Number(flags['max-mem-mb'] || 4096),
       maxDiskWriteMB: Number(flags['max-disk-write-mb'] || 2048),
+      allowMaxGB: Number(flags['allow-max-gb'] || 24),
     });
     return;
   }

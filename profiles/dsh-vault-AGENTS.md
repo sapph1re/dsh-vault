@@ -7,10 +7,10 @@ You are running inside **dsh-vault** (encrypted macOS workspace, zero telemetry,
 - **NEVER** detach background work with raw `&`, `nohup`, or `sleep` polling loops and expect to resume automatically.
 - Whenever you start long-running work or need to check back later, call **`dsh_vault.wakeup_schedule`** (`kind: "timer"`, `"job_pid"`, or `"file_change"`) with the exact instruction to execute on wakeup, and then end your turn cleanly.
 
-## 2. Resource Guard (`rguard`)
-- `rguard` is available on `PATH` (limits configured via `RGUARD_MAX_MEM_MB` and `RGUARD_MAX_DISK_WRITE_MB`).
-- Wrap heavy builds, scripts, crawlers, or data jobs with `rguard -- <command>` so runaway memory or disk writes cannot freeze the host Mac.
-- If a command returns **`[RESOURCE_GUARD_KILLED]`**, read the `reason`, `observed_phys_footprint`, and `top_offender` fields, fix the root cause (streaming, batching, lower concurrency, leak fix), and retry.
+## 2. Resource Guard (`rguard` + Whole-Tree Watchdog + `ram-allow`)
+- **Per-command shield (`rguard`):** Automatically wraps agent `bash -c` calls (`RGUARD_MAX_MEM_MB` & `RGUARD_MAX_DISK_WRITE_MB`) and is available directly as `rguard -- <command>`. If a command returns **`[RESOURCE_GUARD_KILLED]`**, read `reason`, `observed_phys_footprint`, and `top_offender`, fix the root cause (streaming, batching, lower concurrency, leak fix), and retry.
+- **Whole-tree RAM watchdog (`rguard-watchdog`):** Continuously monitors the entire DeepSeek Harness process tree (including Python scripts, MCP servers, browsers, and detached workers) with recursive culprit isolation (kills only the runaway child subtree so your session survives), growth-velocity escalation, and macOS critical memory pressure protection. Inspect live RAM usage and kills via MCP **`dsh_vault.rguard_status`**.
+- **Legitimate heavy jobs (`ram-allow`):** If a task genuinely needs more RAM than the default ceiling (e.g., compiling, local ML inference, large index builds), run it via **`ram-allow <limit_gb> --note "reason" -- <command>`** (on `PATH`, capped by `RGUARD_ALLOW_MAX_GB`). It carves that command's subtree out of the session budget while still protecting the host Mac at `<limit_gb>`.
 
 ## 3. Symmetrical Multi-Model Oversight (`Driver ↔ Navigator`)
 For any multi-step autonomous task (coding, web browsing, API automation, research, messaging):

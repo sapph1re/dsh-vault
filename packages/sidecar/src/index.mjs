@@ -17,19 +17,32 @@ class RguardMetricsBuffer {
   constructor() {
     this.samples = [];
     this.kills = [];
+    this.warnings = [];
+    this.watchdog = null;
   }
   record(evt) {
     const stamped = { ...evt, at: new Date().toISOString() };
     if (evt.type === 'killed') {
       this.kills.unshift(stamped);
       if (this.kills.length > 50) this.kills.pop();
+    } else if (evt.type === 'warn') {
+      this.warnings.unshift(stamped);
+      if (this.warnings.length > 50) this.warnings.pop();
     } else {
       this.samples.unshift(stamped);
       if (this.samples.length > 50) this.samples.pop();
     }
   }
+  recordWatchdog(snapshot) {
+    this.watchdog = { ...snapshot, updated_at: new Date().toISOString() };
+  }
   getSnapshot() {
-    return { samples: this.samples, kills: this.kills };
+    return {
+      watchdog: this.watchdog,
+      samples: this.samples,
+      warnings: this.warnings,
+      kills: this.kills,
+    };
   }
 }
 
@@ -189,11 +202,34 @@ export function createSidecarServer({
       return;
     }
 
+    if (req.method === 'POST' && url.pathname === '/api/rguard/watchdog') {
+      try {
+        const body = await readJsonBody(req);
+        rguardMetrics.recordWatchdog(body);
+        broadcast({ type: 'rguard_watchdog', watchdog: body });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+      } catch (err) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: err.message }));
+      }
+      return;
+    }
+
     if (req.method === 'POST' && url.pathname === '/api/rguard/event') {
       try {
         const body = await readJsonBody(req);
         rguardMetrics.record(body);
         broadcast({ type: 'rguard_event', event: body });
+        if (body.type === 'killed' && body.source === 'watchdog') {
+          bridge.enqueueAndDispatch({
+            kind: 'resource_guard_kill',
+            sessionId: 'default',
+            priority: 'high',
+            message: `[RESOURCE_GUARD_WATCHDOG] Stopped ${body.offender || 'process'} (${body.reason || 'memory_limit'}) at ${body.mem_mb ?? '?'} MB.`,
+            metadata: body,
+          }).catch(() => {});
+        }
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: true }));
       } catch (err) {
