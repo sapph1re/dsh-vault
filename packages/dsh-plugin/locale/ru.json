@@ -1,6 +1,6 @@
 {
-  "meta": {
-    "title": "DSH Vault Copilot",
-    "description": "Нативное по-сессионное управление парной работой моделей (Driver↔Navigator), деревом вложенных сессий, автономными пробуждениями и macOS RAM-защитой внутри DeepSeek Harness."
-  }
+  "pair.label": "Пара",
+  "pair.title": "Парный режим",
+  "ram.title": "RAM Guard",
+  "wake.title": "Таймеры агента"
 }

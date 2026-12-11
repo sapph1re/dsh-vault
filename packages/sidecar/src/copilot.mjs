@@ -10,6 +10,7 @@ export class PeerCopilotEngine {
   constructor(stateDir, onEvent = () => {}) {
     this.store = new AtomicJsonStore(path.join(stateDir, 'copilot.json'), {
       activeCharterId: null,
+      preferredNavigatorModel: null,
       chartersBySession: {},
       charters: {},
       gates: [],
@@ -19,6 +20,17 @@ export class PeerCopilotEngine {
       this.store.data.chartersBySession = {};
     }
     this.onEvent = onEvent;
+  }
+
+  getPreferredNavigatorModel() {
+    return this.store.data.preferredNavigatorModel || null;
+  }
+
+  setPreferredNavigatorModel(model) {
+    if (!model) return null;
+    this.store.data.preferredNavigatorModel = String(model);
+    this.store.save();
+    return this.store.data.preferredNavigatorModel;
   }
 
   getCharterForSession(sessionId) {
@@ -142,7 +154,9 @@ export class PeerCopilotEngine {
       highRiskActions,
       driverModel,
       navigatorModel,
-      cadenceSteps: Math.max(1, Number(cadenceSteps || DEFAULT_CADENCE_STEPS)),
+      cadenceSteps: Number.isFinite(Number(cadenceSteps)) && Number(cadenceSteps) >= 1
+        ? Math.floor(Number(cadenceSteps))
+        : DEFAULT_CADENCE_STEPS,
       status: 'active',
       createdAt: new Date().toISOString(),
       stepsSinceLastReview: 0,
@@ -155,18 +169,63 @@ export class PeerCopilotEngine {
     if (sessionId) {
       this.store.data.chartersBySession[sessionId] = id;
     }
+    if (navigatorModel && navigatorModel !== 'model-b') {
+      this.store.data.preferredNavigatorModel = String(navigatorModel);
+    }
     this.store.data.activeCharterId = id;
     this.store.save();
     this.onEvent({ type: 'charter_created', charter, sessionId: charter.sessionId });
     return charter;
   }
 
-  updateCharter({ charterId = null, sessionId = null, driverModel, navigatorModel, cadenceSteps }) {
+  updateCharter({
+    charterId = null,
+    sessionId = null,
+    title,
+    goal,
+    acceptanceCriteria,
+    constraints,
+    driverModel,
+    navigatorModel,
+    cadenceSteps,
+  }) {
     const charter = this._requireCharter(charterId, sessionId);
+    if (title) charter.title = String(title);
+    if (goal) charter.goal = String(goal);
+    if (Array.isArray(acceptanceCriteria)) {
+      const prevByText = new Map(
+        (charter.acceptanceCriteria || []).map((c) => [String(c.text || '').trim(), c])
+      );
+      charter.acceptanceCriteria = acceptanceCriteria.map((item, idx) => {
+        if (typeof item === 'string') {
+          const prev = prevByText.get(item.trim());
+          return {
+            id: prev?.id || `ac-${idx + 1}`,
+            text: item,
+            verified: Boolean(prev?.verified),
+            evidence: prev?.evidence || null,
+          };
+        }
+        const txt = String(item.text || '');
+        const prev = prevByText.get(txt.trim());
+        return {
+          id: item.id || prev?.id || `ac-${idx + 1}`,
+          text: txt,
+          verified: item.verified !== undefined ? Boolean(item.verified) : Boolean(prev?.verified),
+          evidence: item.evidence !== undefined ? item.evidence : (prev?.evidence || null),
+        };
+      });
+    }
+    if (Array.isArray(constraints)) {
+      charter.constraints = constraints.map((s) => String(s));
+    }
     if (driverModel) charter.driverModel = String(driverModel);
-    if (navigatorModel) charter.navigatorModel = String(navigatorModel);
-    if (cadenceSteps !== undefined && Number(cadenceSteps) >= 1) {
-      charter.cadenceSteps = Number(cadenceSteps);
+    if (navigatorModel) {
+      charter.navigatorModel = String(navigatorModel);
+      this.store.data.preferredNavigatorModel = String(navigatorModel);
+    }
+    if (cadenceSteps !== undefined && Number.isFinite(Number(cadenceSteps)) && Number(cadenceSteps) >= 1) {
+      charter.cadenceSteps = Math.floor(Number(cadenceSteps));
     }
     this.store.save();
     this.onEvent({ type: 'charter_updated', charter, sessionId: charter.sessionId });
@@ -307,7 +366,7 @@ export class PeerCopilotEngine {
    * Symmetrical Navigator verdict:
    * approve_continue | steer | interrupt_and_redirect | swap_roles | escalate_to_user
    */
-  submitVerdict({ charterId, sessionId = null, gateId, decision, note = '', newPlan = null }) {
+  submitVerdict({ charterId, sessionId = null, gateId, decision, note = '', newPlan = null, skipBridge = false }) {
     const allowed = new Set([
       'approve_continue',
       'steer',
@@ -366,7 +425,7 @@ export class PeerCopilotEngine {
       this.store.data.verdicts = this.store.data.verdicts.slice(0, 200);
     }
     this.store.save();
-    this.onEvent({ type: 'verdict_submitted', verdict: record, charter, sessionId: charter.sessionId });
+    this.onEvent({ type: 'verdict_submitted', verdict: record, charter, sessionId: charter.sessionId, skipBridge });
     return {
       verdict: record,
       currentDriver: charter.driverModel,

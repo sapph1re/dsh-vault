@@ -200,7 +200,7 @@ export class NavigatorLlmEvaluator {
       decision: parsed.decision,
       note: String(parsed.note || ''),
       newPlan: parsed.newPlan ? String(parsed.newPlan) : null,
-      model: this.config.model,
+      model: targetModel,
     };
   }
 }

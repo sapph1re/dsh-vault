@@ -44,6 +44,30 @@ class RguardMetricsBuffer {
       kills: this.kills,
     };
   }
+  getSummary() {
+    const wd = this.watchdog;
+    const totalMb = wd?.tree_mem_mb ?? wd?.total_mb ?? null;
+    const warnMb = wd?.thresholds?.warn_mb ?? wd?.soft_mb ?? null;
+    const termMb = wd?.thresholds?.term_mb ?? wd?.hard_mb ?? null;
+    const killMb = wd?.thresholds?.kill_mb ?? wd?.hard_mb ?? null;
+    const pressure = wd?.pressure_label ?? wd?.pressure ?? null;
+    const tier = wd?.tier ?? null;
+    const allowedUnits = Array.isArray(wd?.allowed_units) ? wd.allowed_units : Array.isArray(wd?.allow_units) ? wd.allow_units : [];
+    return {
+      active: Boolean(wd),
+      totalMb,
+      warnMb,
+      termMb,
+      killMb,
+      tier,
+      pressure,
+      procCount: wd?.proc_count ?? null,
+      allowCount: allowedUnits.length,
+      killsCount: this.kills.length,
+      warningsCount: this.warnings.length,
+      updatedAt: wd?.updated_at ?? null,
+    };
+  }
 }
 
 function readJsonBody(req) {
@@ -142,7 +166,7 @@ export function createSidecarServer({
 
   const copilot = new PeerCopilotEngine(effectiveStateDir, (evt) => {
     broadcast(evt);
-    if (evt.type === 'verdict_submitted' && evt.verdict && evt.verdict.decision !== 'approve_continue') {
+    if (evt.type === 'verdict_submitted' && !evt.skipBridge && evt.verdict && evt.verdict.decision !== 'approve_continue') {
       const v = evt.verdict;
       bridge.enqueueAndDispatch({
         kind: v.decision,
@@ -168,6 +192,8 @@ export function createSidecarServer({
   });
 
   const rguardMetrics = new RguardMetricsBuffer();
+  const inFlightReviews = new Set();
+  const reviewErrorCooldownUntil = new Map();
   const mcpHandle = createMcpHandler({ wakeups, copilot, sessions, rguardMetrics, navigatorLlm, bridge });
 
   wakeups.start();
@@ -190,10 +216,10 @@ export function createSidecarServer({
         return;
       }
 
-      // Require JSON content-type on mutating JSON POSTs (blocks CORS simple-request text/plain CSRF!)
+      // Require JSON content-type on mutating JSON POSTs (blocks CORS simple-request text/plain & empty-type Blob CSRF!)
       if (req.method === 'POST' && (url.pathname.startsWith('/api/') || url.pathname === '/mcp')) {
         const ct = String(req.headers['content-type'] || '').toLowerCase();
-        if (ct && !ct.includes('application/json')) {
+        if (!ct.includes('application/json')) {
           res.writeHead(415, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ error: 'Content-Type must be application/json' }));
           return;
@@ -240,9 +266,19 @@ export function createSidecarServer({
       return out;
     };
 
+    if (req.method === 'GET' && url.pathname === '/api/rguard') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ rguard: rguardMetrics.getSnapshot(), summary: rguardMetrics.getSummary() }));
+      return;
+    }
+
     if (req.method === 'GET' && url.pathname === '/api/badges') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ badges: buildBadges() }));
+      res.end(JSON.stringify({
+        badges: buildBadges(),
+        preferredNavigatorModel: copilot.getPreferredNavigatorModel(),
+        rguardSummary: rguardMetrics.getSummary(),
+      }));
       return;
     }
 
@@ -259,6 +295,7 @@ export function createSidecarServer({
         sessionId,
         workspaceId,
         copilot: copilot.getState({ sessionId }),
+        preferredNavigatorModel: copilot.getPreferredNavigatorModel(),
         sessions: sessions.getState(null, { sessionId, workspaceId }),
         navigator: navigatorLlm.getInfo(),
         wakeups: wakeups.list(null, { sessionId: showAllWakeups ? null : sessionId }),
@@ -405,13 +442,116 @@ export function createSidecarServer({
       try {
         const body = await readJsonBody(req);
         let charter = null;
+        if (body.navigatorModel) {
+          copilot.setPreferredNavigatorModel(body.navigatorModel);
+        }
         if (body.charterId || body.sessionId) {
           charter = copilot.updateCharter(body);
-        } else if (body.navigatorModel && typeof navigatorLlm.setModel === 'function') {
-          navigatorLlm.setModel(body.navigatorModel);
         }
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: true, navigator: navigatorLlm.getInfo(), charter }));
+        res.end(JSON.stringify({
+          ok: true,
+          navigator: navigatorLlm.getInfo(),
+          preferredNavigatorModel: copilot.getPreferredNavigatorModel(),
+          charter,
+        }));
+      } catch (err) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: err.message }));
+      }
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/copilot/step') {
+      try {
+        const body = await readJsonBody(req);
+        const stepResult = copilot.reportStep(body);
+        let autoVerdict = null;
+        let navigatorError = null;
+        let currentDriver = stepResult.driver;
+        let currentNavigator = stepResult.navigator;
+        const cooldownUntil = reviewErrorCooldownUntil.get(stepResult.charterId) || 0;
+        if (
+          stepResult.needsNavigatorReview &&
+          body.autoReview !== false &&
+          !inFlightReviews.has(stepResult.charterId) &&
+          Date.now() >= cooldownUntil
+        ) {
+          inFlightReviews.add(stepResult.charterId);
+          try {
+            const llmResult = await navigatorLlm.evaluate({
+              reason: `Triggers: ${stepResult.triggers.join(', ')}`,
+              digest: stepResult.digestForNavigator,
+              model: stepResult.navigator,
+            });
+            if (!llmResult.skipped) {
+              const applied = copilot.submitVerdict({
+                charterId: stepResult.charterId,
+                sessionId: stepResult.sessionId,
+                decision: llmResult.decision,
+                note: llmResult.note,
+                newPlan: llmResult.newPlan,
+                skipBridge: Boolean(body.skipBridge),
+              });
+              autoVerdict = applied.verdict;
+              currentDriver = applied.currentDriver;
+              currentNavigator = applied.currentNavigator;
+            }
+          } catch (navErr) {
+            navigatorError = navErr.message;
+            // Prevent blocking storm: back off automatic Navigator calls for 20s on provider failure
+            reviewErrorCooldownUntil.set(stepResult.charterId, Date.now() + 20_000);
+          } finally {
+            inFlightReviews.delete(stepResult.charterId);
+          }
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ stepResult, autoVerdict, navigatorError, currentDriver, currentNavigator }));
+      } catch (err) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: err.message }));
+      }
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/copilot/pre-action-gate') {
+      try {
+        const body = await readJsonBody(req);
+        const gateRes = copilot.requestPreActionGate(body);
+        let autoVerdict = null;
+        let navigatorError = null;
+        let currentDriver = gateRes.gate.driver;
+        let currentNavigator = gateRes.gate.navigator;
+        if (body.autoReview !== false) {
+          try {
+            const digest = copilot.buildNavigatorDigest(gateRes.gate.charterId);
+            const llmResult = await navigatorLlm.evaluate({
+              reason: `Pre-Action Gate: ${gateRes.gate.action} -> ${gateRes.gate.target}`,
+              digest,
+              pendingGate: gateRes.gate,
+              model: digest.navigatorModel,
+            });
+            if (!llmResult.skipped) {
+              const applied = copilot.submitVerdict({
+                charterId: gateRes.gate.charterId,
+                sessionId: gateRes.gate.sessionId,
+                gateId: gateRes.gate.id,
+                decision: llmResult.decision,
+                note: llmResult.note,
+                newPlan: llmResult.newPlan,
+                skipBridge: Boolean(body.skipBridge),
+              });
+              autoVerdict = applied.verdict;
+              currentDriver = applied.currentDriver;
+              currentNavigator = applied.currentNavigator;
+            }
+          } catch (navErr) {
+            // Keep persisted gate pending for manual approval instead of failing HTTP 400!
+            navigatorError = navErr.message;
+          }
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ...gateRes, autoVerdict, navigatorError, currentDriver, currentNavigator }));
       } catch (err) {
         res.writeHead(400, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: err.message }));

@@ -72,13 +72,18 @@ export class NestedSessionTree {
       out[key] = {
         nodeId: n.id,
         dshSessionId: n.dshSessionId || null,
+        title: n.title,
+        goal: n.goal,
+        summary: n.summary || null,
         isNestedChild: Boolean(n.parentId),
         depth: n.depth,
         parentId: n.parentId,
+        parentTitle: parentNode?.title || null,
         parentDshSessionId: parentNode?.dshSessionId || null,
         childCount: childCount.get(key) || 0,
         role: n.role,
         status: n.status,
+        createdAt: n.createdAt || null,
       };
     }
     return out;

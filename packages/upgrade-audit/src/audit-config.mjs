@@ -151,8 +151,10 @@ export function runConfigAudit({ cliBin, patchPath = PATCH_PATH } = {}) {
       /@deepseek-ai\/dsh-host-webserver/,
       /@deepseek-ai\/dsh-api-session-controller/,
       /@deepseek-ai\/dsh-api-workspace-controller/,
+      /@deepseek-ai\/dsh-tools/,
+      /@deepseek-ai\/dsh-system-prompt/,
+      /@deepseek-ai\/dsh-workspace/,
       /@deepseek-ai\/dsh-client-modules/,
-      /@deepseek-ai\/dsh-client-ui-sidebar-right/,
       /@deepseek-ai\/dsh-client-ui-workspace/,
       /@deepseek-ai\/dsh-client-ui-conversation/,
     ];

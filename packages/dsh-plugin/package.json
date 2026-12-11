@@ -1,9 +1,9 @@
 {
   "name": "@dsh-vault/dsh-plugin",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "private": true,
   "type": "module",
-  "description": "Native per-session Driver↔Navigator Copilot, Nested Sessions Tree, Durable Wakeups, and macOS Resource Guard UI for DeepSeek Harness",
+  "description": "Autonomous agent runtime (native tools, system prompt, Pair Mode observer, Left-Sidebar nested sessions, header RAM Guard mini-bar & popovers) for DeepSeek Harness",
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
@@ -25,7 +25,6 @@
       "platform": "web",
       "immediately": true,
       "inject": [
-        "@deepseek-ai/dsh-client-ui-sidebar-right",
         "@deepseek-ai/dsh-client-ui-session",
         "@deepseek-ai/dsh-client-ui-workspace",
         "@deepseek-ai/dsh-client-ui-conversation"

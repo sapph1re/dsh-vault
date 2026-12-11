@@ -47,28 +47,36 @@ export class WakeupScheduler {
     return out;
   }
 
-  schedule({ sessionId = 'default', kind = 'timer', delaySeconds, pid, watchPath, prompt, label }) {
+  schedule({ sessionId = 'default', kind = 'timer', delaySeconds, pid, watchPath, filePath, prompt, label }) {
     if (!prompt || typeof prompt !== 'string' || !prompt.trim()) throw new Error('prompt is required');
-    const allowedKinds = new Set(['timer', 'job_pid', 'file_change']);
-    if (!allowedKinds.has(kind)) throw new Error(`Invalid wakeup kind '${kind}'`);
+    const kindAliases = {
+      timer: 'timer',
+      job_pid: 'job_pid',
+      process_exit: 'job_pid',
+      file_change: 'file_change',
+      file_exists: 'file_change',
+    };
+    const normalizedKind = kindAliases[kind];
+    if (!normalizedKind) throw new Error(`Invalid wakeup kind '${kind}'`);
+    const resolvedInputPath = watchPath || filePath;
 
     let resolvedDelay = null;
     let resolvedPid = null;
     let resolvedWatchPath = null;
 
-    if (kind === 'timer') {
+    if (normalizedKind === 'timer') {
       const n = Number(delaySeconds ?? 60);
       if (!Number.isFinite(n) || n < 1) throw new Error('delaySeconds must be a positive number (>= 1)');
       resolvedDelay = n;
-    } else if (kind === 'job_pid') {
+    } else if (normalizedKind === 'job_pid') {
       const p = Number(pid);
       if (!Number.isInteger(p) || p <= 1) throw new Error('pid must be a valid positive integer (> 1)');
       resolvedPid = p;
-    } else if (kind === 'file_change') {
-      if (!watchPath || typeof watchPath !== 'string' || !watchPath.trim()) {
+    } else if (normalizedKind === 'file_change') {
+      if (!resolvedInputPath || typeof resolvedInputPath !== 'string' || !resolvedInputPath.trim()) {
         throw new Error('watchPath is required for file_change wakeups');
       }
-      resolvedWatchPath = watchPath.trim();
+      resolvedWatchPath = resolvedInputPath.trim();
     }
 
     const id = `wk-${crypto.randomBytes(4).toString('hex')}`;
@@ -76,12 +84,12 @@ export class WakeupScheduler {
     const record = {
       id,
       sessionId: String(sessionId || 'default'),
-      kind,
+      kind: normalizedKind,
       label: String(label || prompt.trim().slice(0, 60)),
       prompt: prompt.trim(),
       status: 'pending',
       createdAt: new Date(now).toISOString(),
-      fireAt: kind === 'timer' ? new Date(now + resolvedDelay * 1000).toISOString() : null,
+      fireAt: normalizedKind === 'timer' ? new Date(now + resolvedDelay * 1000).toISOString() : null,
       pid: resolvedPid,
       watchPath: resolvedWatchPath,
       baselineMtimeMs: null,
@@ -89,7 +97,7 @@ export class WakeupScheduler {
       reason: null,
     };
 
-    if (kind === 'file_change' && record.watchPath) {
+    if (normalizedKind === 'file_change' && record.watchPath) {
       try {
         if (fs.existsSync(record.watchPath)) {
           record.baselineMtimeMs = fs.statSync(record.watchPath).mtimeMs;

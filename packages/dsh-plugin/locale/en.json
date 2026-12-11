@@ -1,6 +1,6 @@
 {
-  "meta": {
-    "title": "DSH Vault Copilot",
-    "description": "Native per-session Driver↔Navigator peer oversight, real nested session trees, autonomous durable wakeups, and macOS whole-tree RAM guard inside DeepSeek Harness."
-  }
+  "pair.label": "Pair",
+  "pair.title": "Pair Mode",
+  "ram.title": "RAM Guard",
+  "wake.title": "Scheduled Wakeups"
 }

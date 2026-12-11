@@ -1087,4 +1087,236 @@ await test('dsh-plugin: boots cleanly inside real dsh web host with client bundl
   }
 });
 
+// 20. Sidecar v2: /api/rguard, /api/copilot/step auto-review + error cooldown, /api/copilot/pre-action-gate pendingGate, wakeup aliases, strict Content-Type
+await test('sidecar v2: /api/rguard, auto-step review & cooldown, pre-action-gate pendingGate, wakeup aliases, strict Content-Type', async () => {
+  const tmpState = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-vault-v2-sidecar-'));
+  let failNextNavigator = false;
+  let capturedUserPayload = null;
+  const mockFetch = async (_url, init) => {
+    if (failNextNavigator) throw new Error('Simulated 429 rate limit');
+    const body = JSON.parse(init.body);
+    capturedUserPayload = JSON.parse(body.messages[1].content);
+    return {
+      ok: true,
+      json: async () => ({
+        choices: [{ message: { content: JSON.stringify({ decision: 'steer', note: 'Watch that edge case' }) } }],
+      }),
+    };
+  };
+  const sidecar = createSidecarServer({
+    port: 0,
+    stateDir: tmpState,
+    navigatorConfig: { configured: true, provider: 'venice', baseUrl: 'http://127.0.0.1:1/v1', apiKey: 'k', model: 'nav-m' },
+    navigatorFetch: mockFetch,
+  });
+  const port = await sidecar.start();
+  const base = `http://127.0.0.1:${port}`;
+  const jsonHdr = { 'content-type': 'application/json' };
+
+  try {
+    // Missing Content-Type on JSON POST must return 415 (blocks empty-Blob CSRF!)
+    const rNoCt = await fetch(`${base}/api/copilot/charter`, { method: 'POST', body: '{"goal":"x"}' });
+    assert.equal(rNoCt.status, 415);
+
+    // Lightweight /api/rguard endpoint returns watchdog summary
+    await fetch(`${base}/api/rguard/watchdog`, {
+      method: 'POST',
+      headers: jsonHdr,
+      body: JSON.stringify({ tree_mem_mb: 1024, thresholds: { warn_mb: 2048, term_mb: 4096, kill_mb: 6144 }, pressure_label: 'normal', tier: 'ok' }),
+    });
+    const rg = await (await fetch(`${base}/api/rguard`)).json();
+    assert.equal(rg.summary.totalMb, 1024);
+    assert.equal(rg.summary.killMb, 6144);
+
+    // Wakeup alias normalization: process_exit -> job_pid, file_exists -> file_change + filePath -> watchPath
+    const wPid = await (await fetch(`${base}/api/wakeups/schedule`, {
+      method: 'POST',
+      headers: jsonHdr,
+      body: JSON.stringify({ sessionId: 's-v2', kind: 'process_exit', pid: process.pid, prompt: 'Wait PID' }),
+    })).json();
+    assert.equal(wPid.kind, 'job_pid');
+    const wFile = await (await fetch(`${base}/api/wakeups/schedule`, {
+      method: 'POST',
+      headers: jsonHdr,
+      body: JSON.stringify({ sessionId: 's-v2', kind: 'file_exists', filePath: '/tmp/nonexistent-v2.flag', prompt: 'Wait file' }),
+    })).json();
+    assert.equal(wFile.kind, 'file_change');
+    assert.equal(wFile.watchPath, '/tmp/nonexistent-v2.flag');
+
+    // Create charter with NaN cadence fallback + verify criterion preservation on refine
+    const ch = await (await fetch(`${base}/api/copilot/charter`, {
+      method: 'POST',
+      headers: jsonHdr,
+      body: JSON.stringify({
+        sessionId: 's-v2',
+        goal: 'Initial goal',
+        acceptanceCriteria: ['Tests pass', 'Zero leaks'],
+        cadenceSteps: 'not-a-number',
+      }),
+    })).json();
+    assert.equal(ch.cadenceSteps, 6, 'NaN cadenceSteps must fall back safely to default 6');
+
+    await fetch(`${base}/api/copilot/criterion`, {
+      method: 'POST',
+      headers: jsonHdr,
+      body: JSON.stringify({ sessionId: 's-v2', charterId: ch.id, criterionId: 'ac-1', verified: true, evidence: 'ran tests' }),
+    });
+    const refined = await (await fetch(`${base}/api/copilot/models`, {
+      method: 'POST',
+      headers: jsonHdr,
+      body: JSON.stringify({ sessionId: 's-v2', goal: 'Refined goal', acceptanceCriteria: ['Tests pass', 'Docs updated'], cadenceSteps: 2 }),
+    })).json();
+    assert.equal(refined.charter.acceptanceCriteria[0].verified, true, 'Unchanged criterion must preserve verified=true');
+    assert.equal(refined.charter.acceptanceCriteria[1].verified, false);
+
+    // Pre-Action Gate MUST pass `pendingIrreversibleActionGate` to Navigator LLM
+    const g1 = await (await fetch(`${base}/api/copilot/pre-action-gate`, {
+      method: 'POST',
+      headers: jsonHdr,
+      body: JSON.stringify({ sessionId: 's-v2', action: 'send_email', target: 'ops@example.com', payloadPreview: 'Deploy now' }),
+    })).json();
+    assert.ok(capturedUserPayload?.pendingIrreversibleActionGate, 'Navigator must receive pendingIrreversibleActionGate');
+    assert.equal(capturedUserPayload.pendingIrreversibleActionGate.action, 'send_email');
+    assert.equal(g1.autoVerdict?.decision, 'steer');
+
+    // On Navigator LLM failure, Pre-Action Gate must STILL return 200 and keep gate pending!
+    failNextNavigator = true;
+    const gFailRes = await fetch(`${base}/api/copilot/pre-action-gate`, {
+      method: 'POST',
+      headers: jsonHdr,
+      body: JSON.stringify({ sessionId: 's-v2', action: 'delete_file', target: '/etc/hosts' }),
+    });
+    assert.equal(gFailRes.status, 200);
+    const gFail = await gFailRes.json();
+    assert.equal(gFail.gate.status, 'pending');
+    assert.ok(gFail.navigatorError.includes('429'));
+
+    // Auto-step review on Navigator failure must return 200 + activate cooldown (no HTTP 400 blocking storm!)
+    await fetch(`${base}/api/copilot/step`, { method: 'POST', headers: jsonHdr, body: JSON.stringify({ sessionId: 's-v2', tool: 'bash', target: 'npm test', status: 'ok' }) });
+    const step2Res = await fetch(`${base}/api/copilot/step`, { method: 'POST', headers: jsonHdr, body: JSON.stringify({ sessionId: 's-v2', tool: 'bash', target: 'npm test', status: 'ok' }) });
+    assert.equal(step2Res.status, 200);
+    const step2 = await step2Res.json();
+    assert.ok(step2.navigatorError.includes('429'));
+  } finally {
+    await sidecar.stop();
+    fs.rmSync(tmpState, { recursive: true, force: true });
+  }
+});
+
+// 21. Host Plugin v2: systemPrompt section, 9 native tools auto-bound to exec.agent.id/options.cwd, and tools/post-execute Navigator injection
+await test('dsh-plugin v2: registers systemPrompt, 9 auto-bound host tools, and tools/post-execute Navigator steer injection', async () => {
+  const { apply } = await import(path.join(REPO_ROOT, 'packages', 'dsh-plugin', 'index.js'));
+  const tmpState = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-vault-v2-plugin-'));
+  const sidecar = createSidecarServer({
+    port: 0,
+    stateDir: tmpState,
+    navigatorConfig: { configured: true, provider: 'venice', baseUrl: 'http://127.0.0.1:1/v1', apiKey: 'k', model: 'z-ai-glm-5-3' },
+    navigatorFetch: async () => ({
+      ok: true,
+      json: async () => ({
+        choices: [{ message: { content: JSON.stringify({ decision: 'steer', note: 'Break out of loop now' }) } }],
+      }),
+    }),
+  });
+  const port = await sidecar.start();
+  const prevUrl = process.env.DSH_VAULT_SIDECAR_URL;
+  const prevTok = process.env.DSH_VAULT_SIDECAR_TOKEN;
+  process.env.DSH_VAULT_SIDECAR_URL = `http://127.0.0.1:${port}`;
+  delete process.env.DSH_VAULT_SIDECAR_TOKEN;
+
+  const sections = [];
+  const tools = new Map();
+  let postExecuteHandler = null;
+  const disposers = [];
+  const createdSessions = [];
+
+  const fakeCtx = {
+    logger: { warn: () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d); },
+    inject: (deps, fn) => {
+      if (deps.includes('systemPrompt')) fn({ systemPrompt: { section: (s) => sections.push(s) } });
+      if (deps.includes('tools')) fn({ tools: { register: (t) => tools.set(t.name, t) } });
+    },
+    on: (evt, fn) => { if (evt === 'tools/post-execute') postExecuteHandler = fn; },
+    get: (key) => {
+      if (key === 'sessionController') {
+        return {
+          modelCatalog: async () => ({ groups: [{ id: 'venice', name: 'Venice', models: [{ id: 'glm-5' }, { id: 'z-ai-glm-5-3' }] }] }),
+          commands: {
+            create: async (req) => { const id = `session-child-${createdSessions.length + 1}`; createdSessions.push({ id, req }); return { sessionId: id }; },
+            rename: async () => {},
+            selectModel: async () => {},
+            prompt: async () => {},
+          },
+        };
+      }
+      if (key === 'workspaceRegistry') {
+        return { list: () => [], get: () => null };
+      }
+      return null;
+    },
+  };
+
+  try {
+    apply(fakeCtx);
+    assert.equal(sections.length, 1);
+    assert.equal(sections[0].name, 'dsh-vault:runtime');
+    assert.ok(sections[0].text.includes('dsh_wakeup_schedule'));
+    assert.ok(sections[0].text.includes('dsh_nested_spawn'));
+
+    const expectedTools = [
+      'dsh_wakeup_schedule', 'dsh_wakeup_cancel', 'dsh_nested_spawn', 'dsh_nested_message',
+      'dsh_nested_status', 'dsh_pair_charter', 'dsh_pair_pre_action_gate', 'dsh_pair_pre_exit_gate', 'dsh_rguard_status',
+    ];
+    for (const tn of expectedTools) {
+      assert.ok(tools.has(tn), `Missing native tool: ${tn}`);
+      const t = tools.get(tn);
+      assert.equal(typeof t.output?.render, 'function');
+      const rendered = t.output.render({}, { ok: true, summary: 'ok' });
+      assert.ok(Array.isArray(rendered) && rendered[0]?.type === 'text');
+    }
+
+    const fakeExec = {
+      agent: {
+        id: 'session-master-1',
+        options: { cwd: tmpState },
+        model: { current: () => ({ provider: 'venice', model: 'glm-5' }) },
+      },
+    };
+
+    // Agent starts Pair Charter with cadence=1, then executes a tool -> tools/post-execute injects Navigator steer!
+    const chRes = await tools.get('dsh_pair_charter').execute({ goal: 'Test auto observer', cadence_steps: 1 }, fakeExec);
+    assert.equal(chRes.ok, true);
+
+    assert.equal(typeof postExecuteHandler, 'function');
+    const postOut = await postExecuteHandler(
+      { agent: fakeExec.agent, name: 'bash', arguments: { command: 'pytest' } },
+      { output: 'ok' },
+      async () => ({ additionalContexts: [] })
+    );
+    assert.equal(postOut.additionalContexts.length, 1);
+    assert.equal(postOut.additionalContexts[0].source.kind, 'dsh-vault-navigator');
+    assert.ok(postOut.additionalContexts[0].content[0].text.includes('Break out of loop now'));
+
+    // Agent spawns a nested child using exec.agent.options.cwd
+    const spRes = await tools.get('dsh_nested_spawn').execute({ title: 'Worker 1', goal: 'Do work', run_now: false }, fakeExec);
+    assert.equal(spRes.ok, true);
+    assert.equal(createdSessions.length, 1);
+    assert.equal(createdSessions[0].req.cwd, tmpState);
+
+    // Agent schedules wakeup via process_exit alias
+    const wkRes = await tools.get('dsh_wakeup_schedule').execute({ kind: 'process_exit', pid: process.pid, prompt: 'Check job' }, fakeExec);
+    assert.equal(wkRes.ok, true);
+    assert.ok(wkRes.summary.includes('job_pid'));
+  } finally {
+    for (const d of disposers) { try { d(); } catch {} }
+    if (prevUrl === undefined) delete process.env.DSH_VAULT_SIDECAR_URL;
+    else process.env.DSH_VAULT_SIDECAR_URL = prevUrl;
+    if (prevTok === undefined) delete process.env.DSH_VAULT_SIDECAR_TOKEN;
+    else process.env.DSH_VAULT_SIDECAR_TOKEN = prevTok;
+    await sidecar.stop();
+    fs.rmSync(tmpState, { recursive: true, force: true });
+  }
+});
+
 console.log(`\nSummary: ${passed} passed, ${skipped} skipped.`);

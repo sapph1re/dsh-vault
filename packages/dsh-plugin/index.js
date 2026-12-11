@@ -6,15 +6,18 @@ import https from 'node:https';
  * Native DeepSeek Harness Host Plugin (`@dsh-vault/dsh-plugin`).
  *
  * Runs directly inside `dsh-desktop-host` (and `dsh --profile web`):
- * 1. Registers same-origin authenticated routes `/dsh-vault-api/*` on `ctx.webServer`
- *    (fail-closed via `ctx.connection.requestRejection`, zero CORS/CSP friction).
- * 2. Bridges live per-session & per-workspace state with the local dsh-vault Sidecar
- *    using per-launch bearer auth (`DSH_VAULT_SIDECAR_TOKEN`).
- * 3. Integrates natively with `ctx.sessionController` and `ctx.llm`:
- *    - Real nested child sessions (`create` + `rename` + `selectModel` + `prompt`)
- *    - Real autonomous wakeup execution (`wakeup_fired` SSE -> `promptLiveSession`)
- *    - Live model switching on `Driver ↔ Navigator` role swaps (`selectModel` + handoff)
- *    - Live model catalog directly from DeepSeek Harness's configured LLM providers.
+ * 1. Injects concise native behavioral instructions via `ctx.systemPrompt.section`
+ *    into EVERY session (turn/wakeup lifecycle, nested sessions, Pair Mode, `ram-allow`).
+ * 2. Registers native host-plane tools via `ctx.tools.register` (`dsh_wakeup_*`,
+ *    `dsh_nested_*`, `dsh_pair_*`, `dsh_rguard_status`) that automatically bind
+ *    `exec.agent.id` (calling sessionId) and `exec.agent.cwd` (workspace path).
+ * 3. Automatically observes Driver tool calls in Pair Mode via `ctx.on('tools/post-execute')`,
+ *    running zero-token loop/error heuristics, invoking the peer Navigator LLM when triggered,
+ *    switching live models on `swap_roles`, and injecting Navigator steers via `additionalContexts`.
+ * 4. Places newly spawned nested child sessions physically underneath their parent in the
+ *    Left Sidebar via `workspace.insertSessionBefore(...)`.
+ * 5. Serves same-origin authenticated `/dsh-vault-api/*` routes on `ctx.webServer`
+ *    (fail-closed via `ctx.connection.requestRejection`).
  */
 
 export const name = 'dsh-vault-plugin';
@@ -22,6 +25,54 @@ export const name = 'dsh-vault-plugin';
 const ROUTE_PREFIX = '/dsh-vault-api';
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_SSE_BUF_CHARS = 512 * 1024;
+
+const SELF_TOOL_PREFIX = 'dsh_';
+
+const GENERIC_TOOL_OUTPUT_SCHEMA = {
+  type: 'object',
+  properties: {
+    ok: { type: 'boolean' },
+    summary: { type: 'string' },
+    data: { type: 'string' },
+  },
+  required: ['ok', 'summary'],
+};
+
+function makeTool({ name: toolName, description, properties = {}, required = [], execute, presentCall }) {
+  const parameters = {
+    type: 'object',
+    properties,
+    ...(required.length > 0 ? { required } : {}),
+  };
+  return {
+    name: toolName,
+    description,
+    parameters,
+    output: {
+      schema: GENERIC_TOOL_OUTPUT_SCHEMA,
+      render: (_args, value) => [{
+        type: 'text',
+        text: value?.data ? `${value.summary}\n${value.data}` : String(value?.summary ?? ''),
+      }],
+    },
+    execute: async (args, exec) => {
+      try {
+        const res = await execute(args || {}, exec);
+        return {
+          ok: true,
+          summary: String(res?.summary ?? 'OK'),
+          ...(res?.data !== undefined ? { data: typeof res.data === 'string' ? res.data : JSON.stringify(res.data) } : {}),
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          summary: `Error: ${err?.message || String(err)}`,
+        };
+      }
+    },
+    ...(presentCall ? { presentCall } : {}),
+  };
+}
 
 function getSidecarBaseUrl() {
   return (process.env.DSH_VAULT_SIDECAR_URL || 'http://127.0.0.1:43118').replace(/\/$/, '');
@@ -101,10 +152,6 @@ async function sidecarFetch(pathname, { method = 'GET', body = null, timeoutMs =
   return parsed;
 }
 
-/**
- * Collect configured provider/model pairs from DeepSeek Harness's live `sessionController.modelCatalog()`
- * (returns `{ groups: [{ id, name, models: [{ id, name }] }] }`) and/or `ctx.llm.listProviders()` + `await ctx.llm.listModels(id)`.
- */
 async function listAvailableModels(ctx) {
   const models = [];
   const seen = new Set();
@@ -150,10 +197,6 @@ async function listAvailableModels(ctx) {
   return models;
 }
 
-/**
- * Resolve a model string against DSH's configured catalog (exact key/model match BEFORE splitting on `/`,
- * so OpenRouter-style IDs like `deepseek/deepseek-chat` resolve cleanly!).
- */
 async function resolveProviderAndModel(ctx, rawModel) {
   if (!rawModel || rawModel === 'default') return null;
   const trimmed = String(rawModel).trim();
@@ -167,9 +210,23 @@ async function resolveProviderAndModel(ctx, rawModel) {
   return null;
 }
 
-/**
- * Deliver a text turn directly into a live DeepSeek Harness session via `ctx.sessionController`.
- */
+async function selectLiveModel(ctx, sessionId, rawModel) {
+  if (!sessionId || !rawModel) return { switched: false, error: null };
+  const sc = ctx.get('sessionController');
+  const cmds = sc?.commands || sc;
+  if (!cmds || typeof cmds.selectModel !== 'function') {
+    return { switched: false, error: 'selectModel unavailable' };
+  }
+  const resolved = await resolveProviderAndModel(ctx, rawModel);
+  if (!resolved) return { switched: false, error: `Unknown model: ${rawModel}` };
+  try {
+    await cmds.selectModel({ sessionId, ...resolved });
+    return { switched: true, error: null };
+  } catch (err) {
+    return { switched: false, error: err?.message || String(err) };
+  }
+}
+
 async function promptLiveSession(ctx, sessionId, text) {
   if (!sessionId || !text) return { delivered: false, reason: 'missing_session_or_text' };
   const sc = ctx.get('sessionController');
@@ -196,6 +253,73 @@ async function promptLiveSession(ctx, sessionId, text) {
   }
 }
 
+function findWorkspaceForSession(ctx, sessionId, cwd = null) {
+  try {
+    const reg = ctx.get('workspaceRegistry');
+    if (!reg || typeof reg.list !== 'function') return null;
+    const all = reg.list() || [];
+    if (sessionId) {
+      const bySession = all.find((w) => Array.isArray(w.sessionIds) && w.sessionIds.includes(sessionId));
+      if (bySession) return bySession;
+    }
+    if (cwd) {
+      const clean = String(cwd).replace(/\/+$/, '');
+      const byPath = all.find((w) => String(w.path || '').replace(/\/+$/, '') === clean);
+      if (byPath) return byPath;
+    }
+  } catch {}
+  return null;
+}
+
+/**
+ * Physically place `childDshId` directly underneath `parentDshId` (after any existing
+ * nested descendants of `parentDshId`) in the Left Sidebar workspace list!
+ */
+async function placeChildUnderParent(ctx, parentDshId, childDshId, workspaceId, parentByChild) {
+  if (!parentDshId || !childDshId || parentDshId === childDshId) return false;
+  try {
+    const reg = ctx.get('workspaceRegistry');
+    if (!reg) return false;
+    const ws = (workspaceId && typeof reg.get === 'function' ? reg.get(workspaceId) : null)
+      || findWorkspaceForSession(ctx, parentDshId)
+      || findWorkspaceForSession(ctx, childDshId);
+    if (!ws || typeof ws.insertSessionBefore !== 'function') return false;
+
+    const ids = Array.isArray(ws.sessionIds) ? ws.sessionIds : [];
+    const parentIdx = ids.indexOf(parentDshId);
+    if (parentIdx === -1 || !ids.includes(childDshId)) return false;
+
+    // Helper: is `candidateId` a descendant of `parentDshId`?
+    const isDescendant = (candidateId) => {
+      let cur = parentByChild.get(candidateId);
+      const seen = new Set([candidateId]);
+      while (cur && !seen.has(cur)) {
+        if (cur === parentDshId) return true;
+        seen.add(cur);
+        cur = parentByChild.get(cur);
+      }
+      return false;
+    };
+
+    // Find the first session after parent that is NOT already a descendant of parent (and not childDshId)
+    let anchorId = undefined;
+    for (let i = parentIdx + 1; i < ids.length; i += 1) {
+      const id = ids[i];
+      if (id === childDshId) continue;
+      if (!isDescendant(id)) {
+        anchorId = id;
+        break;
+      }
+    }
+
+    await ws.insertSessionBefore(childDshId, anchorId);
+    return true;
+  } catch (err) {
+    ctx.logger?.warn?.(`[dsh-vault-plugin] placeChildUnderParent(${parentDshId} -> ${childDshId}) skipped: ${err.message}`);
+    return false;
+  }
+}
+
 function openSidecarRequest(pathname, headers = {}) {
   const parsedUrl = new URL(`${getSidecarBaseUrl()}${pathname}`);
   const transport = parsedUrl.protocol === 'https:' ? https : http;
@@ -209,8 +333,186 @@ function openSidecarRequest(pathname, headers = {}) {
   });
 }
 
+function extractStepTarget(args) {
+  if (!args || typeof args !== 'object') return '';
+  for (const key of ['path', 'file_path', 'file', 'url', 'command', 'cmd', 'query', 'pattern', 'target', 'to_session_id']) {
+    if (typeof args[key] === 'string' && args[key].trim()) {
+      return args[key].trim().slice(0, 140);
+    }
+  }
+  return '';
+}
+
+function extractResultInfo(result) {
+  if (!result) return { status: 'ok', summary: '' };
+  const isErr = Boolean(result.isError || result.error || result.status === 'error');
+  let text = '';
+  if (typeof result.error === 'string') text = result.error;
+  else if (result.error?.message) text = result.error.message;
+  else if (typeof result.output === 'string') text = result.output;
+  else if (Array.isArray(result.content)) {
+    text = result.content.map((b) => (typeof b?.text === 'string' ? b.text : '')).filter(Boolean).join(' ');
+  } else if (typeof result.text === 'string') {
+    text = result.text;
+  }
+  const clean = text.replace(/\s+/g, ' ').trim().slice(0, 260);
+  const isRguardKill = /RESOURCE_GUARD|rguard.*killed|OOM|memory limit exceeded/i.test(clean);
+  return {
+    status: isRguardKill ? 'resource_killed' : isErr ? 'error' : 'ok',
+    summary: clean,
+  };
+}
+
+function buildNavigatorContextMessage(verdict, modelSwitched = false, newDriver = null) {
+  const lines = [
+    `[PAIR NAVIGATOR: ${verdict.decision}] (${verdict.byNavigator || 'navigator'})`,
+    verdict.note ? verdict.note : '',
+    verdict.newPlan ? `Suggested plan: ${verdict.newPlan}` : '',
+    verdict.decision === 'swap_roles' && modelSwitched && newDriver
+      ? `Roles swapped: active Driver model is now ${newDriver}. Continue cleanly from the current state.`
+      : '',
+  ].filter(Boolean);
+  return Object.freeze({
+    id: randomUUID(),
+    role: 'user',
+    content: Object.freeze([Object.freeze({ type: 'text', text: lines.join('\n') })]),
+    source: Object.freeze({
+      kind: 'dsh-vault-navigator',
+      form: 'notice',
+      summary: `Navigator: ${verdict.decision}`,
+    }),
+  });
+}
+
+const RUNTIME_PROMPT_TEXT = [
+  '## Autonomous Runtime Capabilities (DSH Vault)',
+  '',
+  '1. **Turn & Wakeup Model**: Ending your turn without calling a tool stops execution completely — nobody will resume you automatically. Whenever you start a background job, long build, server, or async wait that you must check later, ALWAYS call `dsh_wakeup_schedule` (`timer`, `process_exit` with PID, or `file_exists`) BEFORE ending your turn.',
+  '2. **Nested Sessions**: For independent sub-tasks that deserve clean isolated context or parallel execution, call `dsh_nested_spawn` to create a real nested child session (it appears directly under your session in the Left Sidebar and has its own context & subagents). Exchange concise messages with `dsh_nested_message`. If you are a nested child session, report completion or blockers upward concisely via `dsh_nested_status`.',
+  '3. **Pair Mode (`Driver ↔ Navigator`)**: Two peer models can oversee this session together. When Pair Mode is active (or requested by the user), call `dsh_pair_charter` once to set a concise goal, acceptance criteria, and constraints. Your tool steps are monitored automatically in the background by the peer Navigator — you do NOT need to report every step manually. Before irreversible external side effects (emails, messages, public posts, destructive deletes/APIs), call `dsh_pair_pre_action_gate`; before finishing a paired task, call `dsh_pair_pre_exit_gate`.',
+  '4. **Resource Guard (`rguard`)**: Whole-tree RAM protection is active on this machine. For legitimately memory-heavy commands (builds, compilers, ML, large test suites), wrap them with `ram-allow <GB> --note "<reason>" -- <command>`. Use `dsh_rguard_status` to check current memory or recent OOM stops.',
+].join('\n');
+
 export function apply(ctx) {
-  // 1. Background SSE subscription to Sidecar so fired Wakeups ACTUALLY wake up live DSH sessions!
+  // Fast in-memory caches synced atomically from Sidecar (zero overhead on idle/non-paired sessions!)
+  let activePairSessions = new Set();
+  let parentByChild = new Map();
+  let dshIdByNodeId = new Map();
+  let preferredNavigatorCache = null;
+
+  const syncBadgesFromSidecar = async () => {
+    try {
+      const data = await sidecarFetch('/api/badges', { timeoutMs: 4000 });
+      const nextPair = new Set();
+      const nextParents = new Map();
+      const nextNodeMap = new Map();
+      if (data.preferredNavigatorModel) preferredNavigatorCache = data.preferredNavigatorModel;
+      for (const [sid, info] of Object.entries(data.badges || {})) {
+        if (info?.hasCharter) nextPair.add(sid);
+        if (info?.nested?.parentDshSessionId) {
+          nextParents.set(sid, info.nested.parentDshSessionId);
+        }
+        if (info?.nested?.nodeId && info?.nested?.dshSessionId) {
+          nextNodeMap.set(info.nested.nodeId, info.nested.dshSessionId);
+        }
+      }
+      activePairSessions = nextPair;
+      parentByChild = nextParents;
+      dshIdByNodeId = nextNodeMap;
+    } catch {}
+  };
+
+  // Helper shared by both native `dsh_nested_spawn` tool and `/dsh-vault-api/sessions/spawn`
+  const spawnRealChildSession = async ({
+    parentId = null,
+    parentDshSessionId = null,
+    parentTitle = null,
+    title,
+    goal,
+    role = 'worker',
+    model = null,
+    workspace = null,
+    workspaceId = null,
+    dshSessionId = null,
+    runNow = true,
+  }) => {
+    // Preflight sidecar reachability BEFORE minting a real DSH session (avoids orphaned sessions!)
+    await sidecarFetch('/api/health', { timeoutMs: 4000 });
+
+    const sc = ctx.get('sessionController');
+    const cmds = sc?.commands || sc;
+    let realDshSessionId = dshSessionId || null;
+    let modelSwitchError = null;
+
+    let resolvedWorkspaceId = workspaceId || null;
+    let resolvedWorkspacePath = workspace || null;
+    if (!resolvedWorkspaceId) {
+      const ws = findWorkspaceForSession(ctx, parentDshSessionId, workspace);
+      if (ws) {
+        resolvedWorkspaceId = ws.workspaceId || ws.id || null;
+        if (!resolvedWorkspacePath) resolvedWorkspacePath = ws.path || null;
+      }
+    }
+
+    if (!realDshSessionId && cmds && typeof cmds.create === 'function') {
+      const createReq = {};
+      if (resolvedWorkspaceId) createReq.workspaceId = resolvedWorkspaceId;
+      else if (resolvedWorkspacePath) createReq.cwd = resolvedWorkspacePath;
+      const created = await cmds.create(createReq);
+      realDshSessionId = created.sessionId;
+
+      if (title && typeof cmds.rename === 'function') {
+        try { await cmds.rename({ sessionId: realDshSessionId, title }); } catch {}
+      }
+      if (model && model !== 'default') {
+        const sw = await selectLiveModel(ctx, realDshSessionId, model);
+        if (!sw.switched && sw.error) modelSwitchError = sw.error;
+      }
+    }
+
+    const node = await sidecarFetch('/api/sessions/spawn', {
+      method: 'POST',
+      body: {
+        parentId,
+        parentDshSessionId,
+        parentTitle,
+        title,
+        goal,
+        role,
+        model: model || 'default',
+        workspace: resolvedWorkspacePath,
+        workspaceId: resolvedWorkspaceId,
+        dshSessionId: realDshSessionId,
+        runNow: Boolean(runNow),
+      },
+    });
+
+    if (realDshSessionId && node?.id) {
+      dshIdByNodeId.set(node.id, realDshSessionId);
+    }
+    const authoritativeParentDshId = (node?.parentId && dshIdByNodeId.get(node.parentId))
+      || (String(node?.parentId || '').startsWith('session-') ? node.parentId : null)
+      || parentDshSessionId;
+    if (authoritativeParentDshId && realDshSessionId && authoritativeParentDshId !== realDshSessionId) {
+      parentByChild.set(realDshSessionId, authoritativeParentDshId);
+      await placeChildUnderParent(ctx, authoritativeParentDshId, realDshSessionId, resolvedWorkspaceId, parentByChild);
+    }
+
+    let promptDelivery = null;
+    if (runNow !== false && realDshSessionId && goal) {
+      const parentLabel = parentTitle || parentDshSessionId || 'Master Session';
+      const kickoff = [
+        `[NESTED SESSION] Role: ${node.role} | Parent: ${parentLabel}`,
+        `Goal: ${node.goal}`,
+        `When done or blocked, call dsh_nested_status(status="done"|"blocked"|"failed", summary="<concise result>") so your parent session receives your report.`,
+      ].join('\n');
+      promptDelivery = await promptLiveSession(ctx, realDshSessionId, kickoff);
+    }
+
+    return { node, dshSessionId: realDshSessionId, promptDelivery, modelSwitchError };
+  };
+
+  // ── 1. Background SSE listener (wakeups + nested status + activePairSessions sync) ──
   ctx.effect(() => {
     let closed = false;
     let activeReq = null;
@@ -245,6 +547,7 @@ export function apply(ctx) {
           scheduleReconnect(3500);
           return;
         }
+        syncBadgesFromSidecar();
         let buf = '';
         res.setEncoding('utf8');
         res.on('data', (chunk) => {
@@ -259,7 +562,14 @@ export function apply(ctx) {
             if (!line) continue;
             let evt;
             try { evt = JSON.parse(line.slice(6)); } catch { continue; }
-            if (evt.type === 'wakeup_fired' && evt.wakeup?.sessionId && evt.wakeup.sessionId !== 'default') {
+
+            if (evt.type === 'charter_created' && evt.sessionId) {
+              activePairSessions.add(evt.sessionId);
+            } else if (evt.type === 'charter_closed' && evt.sessionId) {
+              activePairSessions.delete(evt.sessionId);
+            } else if (evt.type === 'nested_session_spawned' && evt.session?.dshSessionId && evt.session?.parentId) {
+              syncBadgesFromSidecar();
+            } else if (evt.type === 'wakeup_fired' && evt.wakeup?.sessionId && evt.wakeup.sessionId !== 'default') {
               const wk = evt.wakeup;
               const msg = `[WAKEUP:${wk.id}] (${wk.reason})\n${wk.prompt}`;
               promptLiveSession(ctx, wk.sessionId, msg).then((resDel) => {
@@ -278,6 +588,7 @@ export function apply(ctx) {
       req.end();
     };
 
+    syncBadgesFromSidecar();
     connectSse();
     return () => {
       closed = true;
@@ -285,9 +596,356 @@ export function apply(ctx) {
       try { activeReq?.destroy(); } catch {}
       activeReq = null;
     };
-  }, 'dsh-vault-plugin: sidecar wakeup listener');
+  }, 'dsh-vault-plugin: sidecar event listener');
 
-  // 2. Register same-origin `/dsh-vault-api/*` routes on `ctx.webServer` (fail-closed via `ctx.connection`)
+  // ── 2. Native System Prompt Section (active in EVERY session automatically) ──
+  ctx.inject(['systemPrompt'], (spCtx) => {
+    try {
+      spCtx.systemPrompt.section({
+        name: 'dsh-vault:runtime',
+        order: 90,
+        text: RUNTIME_PROMPT_TEXT,
+      });
+    } catch (err) {
+      ctx.logger?.warn?.(`[dsh-vault-plugin] systemPrompt.section failed: ${err.message}`);
+    }
+  });
+
+  // ── 3. Native Host-Plane Agent Tools (`exec.agent.id` auto-bound!) ──────────
+  ctx.inject(['tools'], (tCtx) => {
+    const registerSafe = (def) => {
+      try {
+        tCtx.tools.register(def);
+      } catch (err) {
+        ctx.logger?.warn?.(`[dsh-vault-plugin] Failed to register tool ${def.name}: ${err.message}`);
+      }
+    };
+
+    registerSafe(makeTool({
+      name: 'dsh_wakeup_schedule',
+      description: 'Schedule a durable autonomous wakeup that resumes THIS session later. Use before ending your turn whenever a background job, build, server, or async wait must be checked later.',
+      properties: {
+        kind: { type: 'string', enum: ['timer', 'job_pid', 'file_change', 'process_exit', 'file_exists'], description: 'Trigger type: timer (seconds), job_pid / process_exit (PID exits), or file_change / file_exists (path appears/changes).' },
+        prompt: { type: 'string', description: 'Concise instruction delivered to you when the wakeup fires.' },
+        delay_seconds: { type: 'number', description: 'Delay in seconds (for kind="timer", e.g. 60).' },
+        pid: { type: 'number', description: 'Process ID to watch (for kind="job_pid" / "process_exit").' },
+        file_path: { type: 'string', description: 'Absolute file path to watch (for kind="file_change" / "file_exists").' },
+      },
+      required: ['kind', 'prompt'],
+      presentCall: (a) => ({ card: 'generic', title: 'Schedule wakeup', kind: 'other', rawInput: a.kind === 'timer' ? `${a.delay_seconds || 60}s` : a.kind }),
+      execute: async (args, exec) => {
+        const sessionId = exec?.agent?.id || 'default';
+        const out = await sidecarFetch('/api/wakeups/schedule', {
+          method: 'POST',
+          body: {
+            kind: args.kind,
+            sessionId,
+            prompt: args.prompt,
+            delaySeconds: args.delay_seconds,
+            pid: args.pid,
+            watchPath: args.file_path || args.watch_path,
+          },
+        });
+        return { summary: `Wakeup ${out.id} scheduled (${out.kind}) for session ${sessionId}.`, data: out };
+      },
+    }));
+
+    registerSafe(makeTool({
+      name: 'dsh_wakeup_cancel',
+      description: 'Cancel a previously scheduled pending wakeup by its ID.',
+      properties: {
+        id: { type: 'string', description: 'Wakeup ID returned by dsh_wakeup_schedule.' },
+      },
+      required: ['id'],
+      presentCall: (a) => ({ card: 'generic', title: 'Cancel wakeup', kind: 'other', rawInput: a.id }),
+      execute: async (args) => {
+        const out = await sidecarFetch('/api/wakeups/cancel', { method: 'POST', body: { id: args.id } });
+        return { summary: `Wakeup ${args.id} cancelled.`, data: out };
+      },
+    }));
+
+    registerSafe(makeTool({
+      name: 'dsh_nested_spawn',
+      description: 'Spawn a real nested child session directly under THIS session in the Left Sidebar, with its own isolated context, role, optional model, and independent subagent budget.',
+      properties: {
+        title: { type: 'string', description: 'Short descriptive title shown in the Left Sidebar under this session.' },
+        goal: { type: 'string', description: 'Clear task objective and deliverable for the child session.' },
+        role: { type: 'string', description: 'Short role label (e.g. researcher, worker, verifier, implementer).' },
+        model: { type: 'string', description: 'Optional provider/model key for the child session (defaults to workspace default).' },
+        run_now: { type: 'boolean', description: 'Start the child session immediately with its kickoff prompt (default true).' },
+      },
+      required: ['title', 'goal'],
+      presentCall: (a) => ({ card: 'generic', title: 'Spawn nested session', kind: 'other', rawInput: a.title }),
+      execute: async (args, exec) => {
+        const parentDshSessionId = exec?.agent?.id || null;
+        const workspace = exec?.agent?.cwd || exec?.agent?.options?.cwd || null;
+        const out = await spawnRealChildSession({
+          parentDshSessionId,
+          title: args.title,
+          goal: args.goal,
+          role: args.role || 'worker',
+          model: args.model || null,
+          workspace,
+          runNow: args.run_now !== false,
+        });
+        return {
+          summary: `Nested session "${out.node.title}" spawned (${out.dshSessionId || out.node.id})${out.promptDelivery?.delivered ? ' and started' : ''}.`,
+          data: { id: out.node.id, dshSessionId: out.dshSessionId, pathName: out.node.pathName, status: out.node.status },
+        };
+      },
+    }));
+
+    registerSafe(makeTool({
+      name: 'dsh_nested_message',
+      description: 'Send a concise message directly into another nested session (child, sibling, or parent).',
+      properties: {
+        to_session_id: { type: 'string', description: 'Target session ID (returned by dsh_nested_spawn or parent session ID).' },
+        message: { type: 'string', description: 'Concise directive, question, or result to deliver.' },
+      },
+      required: ['to_session_id', 'message'],
+      presentCall: (a) => ({ card: 'generic', title: 'Message nested session', kind: 'other', rawInput: a.to_session_id }),
+      execute: async (args, exec) => {
+        const fromSessionId = exec?.agent?.id || 'parent';
+        const msg = await sidecarFetch('/api/sessions/message', {
+          method: 'POST',
+          body: { fromSessionId, toSessionId: args.to_session_id, message: args.message },
+        });
+        const targetDshId = dshIdByNodeId.get(args.to_session_id)
+          || (String(args.to_session_id).startsWith('session-') ? args.to_session_id : null);
+        let delivery = null;
+        if (targetDshId) {
+          delivery = await promptLiveSession(ctx, targetDshId, `[NESTED MESSAGE from ${fromSessionId}]\n${args.message}`);
+        }
+        return {
+          summary: delivery?.delivered
+            ? `Message delivered live to ${targetDshId}.`
+            : `Message recorded for ${args.to_session_id}${delivery?.reason ? ` (live delivery skipped: ${delivery.reason})` : ''}.`,
+          data: { message: msg, delivery },
+        };
+      },
+    }));
+
+    registerSafe(makeTool({
+      name: 'dsh_nested_status',
+      description: 'Report this nested session status (done, blocked, failed, running) and concise summary upward to its parent session.',
+      properties: {
+        status: { type: 'string', enum: ['idle', 'running', 'blocked', 'done', 'failed'], description: 'Current lifecycle status of this nested session.' },
+        summary: { type: 'string', description: 'Concise outcome or blocker summary for the parent session.' },
+        session_id: { type: 'string', description: 'Optional explicit session ID (defaults to current session).' },
+      },
+      required: ['status', 'summary'],
+      presentCall: (a) => ({ card: 'generic', title: 'Report nested status', kind: 'other', rawInput: a.status }),
+      execute: async (args, exec) => {
+        const sid = args.session_id || exec?.agent?.id;
+        const node = await sidecarFetch('/api/sessions/status', {
+          method: 'POST',
+          body: { sessionId: sid, status: args.status, summary: args.summary },
+        });
+        // Deliver concise upward report straight into live parent DSH session!
+        let parentDelivery = null;
+        const parentDshId = parentByChild.get(sid) || (String(node.parentId || '').startsWith('session-') ? node.parentId : null);
+        if (parentDshId && ['done', 'blocked', 'failed'].includes(args.status)) {
+          parentDelivery = await promptLiveSession(
+            ctx,
+            parentDshId,
+            `[NESTED CHILD ${args.status.toUpperCase()}: ${node.title} (${sid})]\n${args.summary}`
+          );
+        }
+        return { summary: `Reported status "${args.status}" for ${sid}${parentDelivery?.delivered ? ' (parent notified)' : ''}.`, data: node };
+      },
+    }));
+
+    registerSafe(makeTool({
+      name: 'dsh_pair_charter',
+      description: 'Start or refine Pair Mode (Driver ↔ Navigator) Task Charter for THIS session. Sets concise goal, acceptance criteria, and constraints so the peer Navigator model watches your trajectory automatically.',
+      properties: {
+        goal: { type: 'string', description: 'Concise objective of this session.' },
+        title: { type: 'string', description: 'Optional short title.' },
+        acceptance_criteria: { type: 'array', items: { type: 'string' }, description: 'List of concrete acceptance criteria to verify before finishing.' },
+        constraints: { type: 'array', items: { type: 'string' }, description: 'Hard constraints or guardrails the Navigator must enforce.' },
+        navigator_model: { type: 'string', description: 'Optional Navigator provider/model key.' },
+        cadence_steps: { type: 'number', description: 'Optional tool-step cadence between automatic Navigator reviews (default 6).' },
+      },
+      required: ['goal'],
+      presentCall: (a) => ({ card: 'generic', title: 'Configure Pair Charter', kind: 'other', rawInput: a.title || a.goal?.slice(0, 60) }),
+      execute: async (args, exec) => {
+        const sessionId = exec?.agent?.id;
+        const agentCwd = exec?.agent?.cwd || exec?.agent?.options?.cwd || null;
+        const curModel = exec?.agent?.model?.current?.();
+        const driverModel = curModel?.provider && curModel?.model ? `${curModel.provider}/${curModel.model}` : undefined;
+        const ws = findWorkspaceForSession(ctx, sessionId, agentCwd);
+
+        // If an active charter already exists for this session, refine it in place!
+        if (sessionId && activePairSessions.has(sessionId)) {
+          const out = await sidecarFetch('/api/copilot/models', {
+            method: 'POST',
+            body: {
+              sessionId,
+              title: args.title,
+              goal: args.goal,
+              acceptanceCriteria: args.acceptance_criteria,
+              constraints: args.constraints,
+              ...(driverModel ? { driverModel } : {}),
+              ...(args.navigator_model ? { navigatorModel: args.navigator_model } : {}),
+              ...(args.cadence_steps ? { cadenceSteps: args.cadence_steps } : {}),
+            },
+          });
+          return { summary: `Pair Charter refined for ${sessionId}.`, data: out.charter || out };
+        }
+
+        const catalog = await listAvailableModels(ctx);
+        const effDriver = driverModel || catalog[0]?.key || 'default';
+        const effNav = args.navigator_model
+          || preferredNavigatorCache
+          || catalog.find((m) => m.key !== effDriver)?.key
+          || catalog[0]?.key
+          || 'model-b';
+
+        const charter = await sidecarFetch('/api/copilot/charter', {
+          method: 'POST',
+          body: {
+            sessionId,
+            workspaceId: ws?.workspaceId || ws?.id || null,
+            workspacePath: ws?.path || agentCwd || null,
+            title: args.title || args.goal.slice(0, 64),
+            goal: args.goal,
+            acceptanceCriteria: args.acceptance_criteria || [],
+            constraints: args.constraints || [],
+            driverModel: effDriver,
+            navigatorModel: effNav,
+            cadenceSteps: args.cadence_steps || 6,
+          },
+        });
+        if (sessionId) activePairSessions.add(sessionId);
+        return { summary: `Pair Mode active (${charter.driverModel} ↔ ${charter.navigatorModel}).`, data: charter };
+      },
+    }));
+
+    registerSafe(makeTool({
+      name: 'dsh_pair_pre_action_gate',
+      description: 'Request Navigator approval BEFORE executing an irreversible external side effect (sending email/message, posting form, mutating external API, destructive delete).',
+      properties: {
+        action: { type: 'string', description: 'Action name (e.g. send_email, http_post, delete_file).' },
+        target: { type: 'string', description: 'Recipient, URL, or resource path.' },
+        payload_preview: { type: 'string', description: 'Short preview of payload/message to send.' },
+        rationale: { type: 'string', description: 'Why this action satisfies the Task Charter.' },
+      },
+      required: ['action', 'target'],
+      presentCall: (a) => ({ card: 'generic', title: 'Pre-Action Gate', kind: 'other', rawInput: `${a.action} → ${a.target}` }),
+      execute: async (args, exec) => {
+        const sessionId = exec?.agent?.id;
+        const out = await sidecarFetch('/api/copilot/pre-action-gate', {
+          method: 'POST',
+          body: {
+            sessionId,
+            action: args.action,
+            target: args.target,
+            payloadPreview: args.payload_preview || '',
+            rationale: args.rationale || '',
+            skipBridge: true,
+          },
+        });
+        if (out.autoVerdict?.decision === 'swap_roles' && sessionId && out.currentDriver) {
+          await selectLiveModel(ctx, sessionId, out.currentDriver);
+        }
+        const decision = out.autoVerdict?.decision || out.gate?.status || 'pending';
+        return {
+          summary: `Pre-Action Gate (${args.action} → ${args.target}): ${decision}${out.autoVerdict?.note ? ` — ${out.autoVerdict.note}` : ''}${out.navigatorError ? ` (Navigator offline, awaiting user approval)` : ''}`,
+          data: out,
+        };
+      },
+    }));
+
+    registerSafe(makeTool({
+      name: 'dsh_pair_pre_exit_gate',
+      description: 'Check whether all Pair Mode acceptance criteria are verified and no Pre-Action Gates remain pending before completing the task.',
+      properties: {},
+      required: [],
+      presentCall: () => ({ card: 'generic', title: 'Pre-Exit Gate check', kind: 'read' }),
+      execute: async (_args, exec) => {
+        const sessionId = exec?.agent?.id;
+        const out = await sidecarFetch('/api/copilot/pre-exit', { method: 'POST', body: { sessionId } });
+        return {
+          summary: out.readyToFinish
+            ? 'Pre-Exit Gate PASSED: all criteria verified and no pending gates.'
+            : `Pre-Exit Gate NOT READY: ${out.unverifiedCriteria?.length || 0} unverified criteria, ${out.pendingGates?.length || 0} pending gates.`,
+          data: out,
+        };
+      },
+    }));
+
+    registerSafe(makeTool({
+      name: 'dsh_rguard_status',
+      description: 'Inspect live macOS Whole-Tree RAM Watchdog metrics, memory pressure, active ram-allow units, and recent OOM warnings or kills.',
+      properties: {},
+      required: [],
+      presentCall: () => ({ card: 'generic', title: 'Check RAM Guard', kind: 'read' }),
+      execute: async () => {
+        const data = await sidecarFetch('/api/rguard', { timeoutMs: 4000 });
+        const rg = data.rguard || {};
+        const wd = rg.watchdog;
+        const totalMb = wd?.tree_mem_mb ?? wd?.total_mb;
+        const warnMb = wd?.thresholds?.warn_mb ?? wd?.soft_mb;
+        const killMb = wd?.thresholds?.kill_mb ?? wd?.thresholds?.term_mb ?? wd?.hard_mb;
+        const pressure = wd?.pressure_label ?? wd?.pressure ?? 'normal';
+        const summary = wd
+          ? `Whole-Tree RAM: ${Math.round(totalMb ?? 0)} MB (warn ${warnMb ?? '?'} MB / kill ${killMb ?? '?'} MB, tier: ${wd.tier || 'ok'}, pressure: ${pressure}) | kills: ${rg.kills?.length || 0}`
+          : `RAM Watchdog standby | kills: ${rg.kills?.length || 0}, warnings: ${rg.warnings?.length || 0}`;
+        return { summary, data: rg };
+      },
+    }));
+  });
+
+  // ── 4. Automatic Pair Mode Step Observer (`tools/post-execute` waterfall) ───
+  ctx.on('tools/post-execute', async (exec, result, next) => {
+    const downstream = await next();
+    const sessionId = exec?.agent?.id;
+    const toolName = String(exec?.name || '');
+    if (!sessionId || !activePairSessions.has(sessionId) || toolName.startsWith(SELF_TOOL_PREFIX)) {
+      return downstream;
+    }
+
+    try {
+      const target = extractStepTarget(exec?.arguments);
+      const { status, summary } = extractResultInfo(result);
+      const out = await sidecarFetch('/api/copilot/step', {
+        method: 'POST',
+        timeoutMs: 12000,
+        body: {
+          sessionId,
+          tool: toolName,
+          target,
+          summary,
+          status,
+          autoReview: true,
+          skipBridge: true,
+        },
+      });
+
+      const verdict = out?.autoVerdict;
+      if (verdict && verdict.decision && verdict.decision !== 'approve_continue') {
+        let modelSwitched = false;
+        if (verdict.decision === 'swap_roles' && out.currentDriver) {
+          const sw = await selectLiveModel(ctx, sessionId, out.currentDriver);
+          modelSwitched = sw.switched;
+        }
+        const notice = buildNavigatorContextMessage(verdict, modelSwitched, out.currentDriver);
+        const existing = Array.isArray(downstream?.additionalContexts) ? downstream.additionalContexts : [];
+        return {
+          ...downstream,
+          additionalContexts: [...existing, notice],
+        };
+      }
+    } catch (err) {
+      // If charter was closed/missing, clean up local cache so future calls stay zero-overhead
+      if (/No active Task Charter/i.test(err?.message || '')) {
+        activePairSessions.delete(sessionId);
+      }
+    }
+    return downstream;
+  });
+
+  // ── 5. Same-Origin Authenticated `/dsh-vault-api/*` Routes on `ctx.webServer` ──
   ctx.inject(['webServer', 'connection'], (webCtx) => {
     const isRejected = (req, res) => {
       const conn = webCtx.connection;
@@ -324,7 +982,7 @@ export function apply(ctx) {
         }
         const subPath = url.pathname.slice(ROUTE_PREFIX.length).replace(/^\/+/, '');
 
-        // SSE proxy: GET /dsh-vault-api/events (waits for upstream 200 before sending 200 to browser!)
+        // SSE proxy: GET /dsh-vault-api/events
         if (req.method === 'GET' && subPath === 'events') {
           let upReq;
           try {
@@ -385,12 +1043,22 @@ export function apply(ctx) {
             return;
           }
 
+          if (req.method === 'GET' && subPath === 'rguard') {
+            try {
+              const data = await sidecarFetch('/api/rguard', { timeoutMs: 4000 });
+              sendJson(res, 200, { ...data, sidecarOnline: true });
+            } catch {
+              sendJson(res, 200, { rguard: { watchdog: null, samples: [], warnings: [], kills: [] }, summary: null, sidecarOnline: false });
+            }
+            return;
+          }
+
           if (req.method === 'GET' && subPath === 'badges') {
             try {
               const data = await sidecarFetch('/api/badges', { timeoutMs: 5000 });
               sendJson(res, 200, { ...data, sidecarOnline: true });
             } catch {
-              sendJson(res, 200, { badges: {}, sidecarOnline: false });
+              sendJson(res, 200, { badges: {}, rguardSummary: null, preferredNavigatorModel: null, sidecarOnline: false });
             }
             return;
           }
@@ -426,62 +1094,90 @@ export function apply(ctx) {
           }
 
           const ct = String(req.headers['content-type'] || '').toLowerCase();
-          if (ct && !ct.includes('application/json')) {
+          if (!ct.includes('application/json')) {
             sendJson(res, 415, { error: 'Content-Type must be application/json' });
             return;
           }
 
           const body = await readJsonBody(req);
 
-          // Real native nested child session creation inside DeepSeek Harness!
-          if (subPath === 'sessions/spawn') {
-            // Preflight sidecar reachability BEFORE minting a real DSH session (avoids orphaned sessions!)
-            await sidecarFetch('/api/health', { timeoutMs: 4000 });
-
-            const sc = ctx.get('sessionController');
-            const cmds = sc?.commands || sc;
-            let realDshSessionId = body.dshSessionId || null;
-            let modelSwitchError = null;
-
-            if (!realDshSessionId && cmds && typeof cmds.create === 'function') {
-              const createReq = {};
-              if (body.workspaceId) createReq.workspaceId = body.workspaceId;
-              else if (body.workspace) createReq.cwd = body.workspace;
-              const created = await cmds.create(createReq);
-              realDshSessionId = created.sessionId;
-
-              if (body.title && typeof cmds.rename === 'function') {
-                try { await cmds.rename({ sessionId: realDshSessionId, title: body.title }); } catch {}
-              }
-              if (body.model && body.model !== 'default' && typeof cmds.selectModel === 'function') {
-                const resolved = await resolveProviderAndModel(ctx, body.model);
-                if (resolved) {
-                  try { await cmds.selectModel({ sessionId: realDshSessionId, ...resolved }); }
-                  catch (err) { modelSwitchError = err.message; }
+          // Minimal 1-click Pair Mode ON/OFF toggle from the header popover!
+          if (subPath === 'pair/toggle') {
+            const sid = body.sessionId;
+            if (!sid) {
+              sendJson(res, 400, { error: 'sessionId is required' });
+              return;
+            }
+            if (!body.enabled) {
+              activePairSessions.delete(sid);
+              try {
+                const closed = await sidecarFetch('/api/copilot/close', {
+                  method: 'POST',
+                  body: { sessionId: sid },
+                });
+                sendJson(res, 200, { enabled: false, charter: closed });
+              } catch (err) {
+                if (/No active Task Charter/i.test(err?.message || '')) {
+                  sendJson(res, 200, { enabled: false, charter: null });
+                } else {
+                  throw err;
                 }
               }
+              return;
             }
 
-            const node = await sidecarFetch('/api/sessions/spawn', {
+            const catalog = await listAvailableModels(ctx);
+            let liveDriverModel = body.driverModel || null;
+            if (!liveDriverModel) {
+              try {
+                const agent = ctx.get('agents')?.get?.(sid);
+                const cur = agent?.model?.current?.();
+                if (cur?.provider && cur?.model) liveDriverModel = `${cur.provider}/${cur.model}`;
+              } catch {}
+            }
+            const driverModel = liveDriverModel || catalog[0]?.key || 'default';
+            const navigatorModel = body.navigatorModel
+              || preferredNavigatorCache
+              || catalog.find((m) => m.key !== driverModel)?.key
+              || catalog[0]?.key
+              || 'model-b';
+            preferredNavigatorCache = navigatorModel;
+
+            const charter = await sidecarFetch('/api/copilot/charter', {
               method: 'POST',
               body: {
-                ...body,
-                dshSessionId: realDshSessionId,
+                sessionId: sid,
+                workspaceId: body.workspaceId || null,
+                workspacePath: body.workspacePath || null,
+                title: body.title || 'Pair Session',
+                goal: body.goal || body.title || 'Peer-supervised session (agent may refine criteria via dsh_pair_charter)',
+                acceptanceCriteria: Array.isArray(body.acceptanceCriteria) ? body.acceptanceCriteria : [],
+                constraints: Array.isArray(body.constraints) ? body.constraints : [],
+                driverModel,
+                navigatorModel,
+                cadenceSteps: Number(body.cadenceSteps || 6),
               },
             });
+            activePairSessions.add(sid);
+            sendJson(res, 200, { enabled: true, charter });
+            return;
+          }
 
-            let promptDelivery = null;
-            if (body.runNow !== false && realDshSessionId && body.goal) {
-              const parentLabel = body.parentTitle || body.parentDshSessionId || 'Master Session';
-              const kickoff = [
-                `[NESTED SESSION] Role: ${node.role} | Parent: ${parentLabel}`,
-                `Goal: ${node.goal}`,
-                `When done or blocked, report back concisely via dsh_vault.session_update_status(session_id="${node.id}", status="done", summary="...").`,
-              ].join('\n');
-              promptDelivery = await promptLiveSession(ctx, realDshSessionId, kickoff);
-            }
+          // Remember preferred Navigator model even when Pair Mode is OFF
+          if (subPath === 'pair/preferred-model') {
+            const out = await sidecarFetch('/api/copilot/models', {
+              method: 'POST',
+              body: { navigatorModel: body.navigatorModel },
+            });
+            if (body.navigatorModel) preferredNavigatorCache = body.navigatorModel;
+            sendJson(res, 200, out);
+            return;
+          }
 
-            sendJson(res, 200, { node, dshSessionId: realDshSessionId, promptDelivery, modelSwitchError });
+          // Real native nested child session creation inside DeepSeek Harness!
+          if (subPath === 'sessions/spawn') {
+            const out = await spawnRealChildSession(body);
+            sendJson(res, 200, out);
             return;
           }
 
@@ -501,7 +1197,7 @@ export function apply(ctx) {
             return;
           }
 
-          // Live Driver <-> Navigator role swap (switches live model and reports honest status)
+          // Live Driver <-> Navigator role swap
           if (subPath === 'copilot/swap') {
             const out = await sidecarFetch('/api/copilot/swap', { method: 'POST', body });
             let modelSwitched = false;
@@ -509,20 +1205,12 @@ export function apply(ctx) {
             let delivery = null;
             const sid = body.sessionId || out.verdict?.sessionId;
             if (sid && out.currentDriver) {
-              const sc = ctx.get('sessionController');
-              const cmds = sc?.commands || sc;
-              const resolved = await resolveProviderAndModel(ctx, out.currentDriver);
-              if (resolved && cmds && typeof cmds.selectModel === 'function') {
-                try {
-                  await cmds.selectModel({ sessionId: sid, ...resolved });
-                  modelSwitched = true;
-                } catch (err) {
-                  modelSwitchError = err.message;
-                }
-              }
+              const sw = await selectLiveModel(ctx, sid, out.currentDriver);
+              modelSwitched = sw.switched;
+              modelSwitchError = sw.error;
               if (body.notifySession !== false) {
                 const handoffText = modelSwitched
-                  ? `[DRIVER↔NAVIGATOR ROLE SWAP] You (${out.currentDriver}) are now the active Driver; ${out.currentNavigator} is now watching as Navigator. Continue the active Task Charter cleanly.`
+                  ? `[DRIVER↔NAVIGATOR ROLE SWAP] You (${out.currentDriver}) are now the active Driver; ${out.currentNavigator} is now watching as Navigator. Continue cleanly.`
                   : `[DRIVER↔NAVIGATOR ROLE SWAP] Roles updated in Charter (target Driver: ${out.currentDriver}, Navigator: ${out.currentNavigator}${modelSwitchError ? `; live model switch note: ${modelSwitchError}` : ''}).`;
                 delivery = await promptLiveSession(ctx, sid, handoffText);
               }
@@ -531,7 +1219,7 @@ export function apply(ctx) {
             return;
           }
 
-          // Verdict submission — deliver steer/interrupt/swap directives directly into live session
+          // Verdict submission (e.g. Approve/Block Pre-Action Gate)
           if (subPath === 'copilot/verdict') {
             const out = await sidecarFetch('/api/copilot/verdict', { method: 'POST', body });
             let delivery = null;
@@ -556,27 +1244,26 @@ export function apply(ctx) {
             'copilot/close',
             'copilot/review',
             'copilot/pre-exit',
+            'copilot/step',
+            'copilot/pre-action-gate',
             'wakeups/schedule',
             'wakeups/cancel',
             'sessions/status',
           ]);
           if (passthrough.has(subPath)) {
-            const timeoutMs = subPath === 'copilot/review' ? 60000 : 15000;
+            const timeoutMs = subPath === 'copilot/review' || subPath === 'copilot/step' ? 60000 : 15000;
             const out = await sidecarFetch(`/api/${subPath}`, { method: 'POST', body, timeoutMs });
+            if (subPath === 'copilot/charter' && out?.sessionId) activePairSessions.add(out.sessionId);
+            if (subPath === 'copilot/close' && (out?.sessionId || body.sessionId)) activePairSessions.delete(out?.sessionId || body.sessionId);
+            if (subPath === 'copilot/models' && body.navigatorModel) preferredNavigatorCache = body.navigatorModel;
+
             let delivery = null;
             let modelSwitched = false;
             if (subPath === 'copilot/review' && out?.verdict && out.verdict.decision !== 'approve_continue' && body.sessionId) {
               const v = out.verdict;
               if (v.decision === 'swap_roles' && out.currentDriver) {
-                const sc = ctx.get('sessionController');
-                const cmds = sc?.commands || sc;
-                const resolved = await resolveProviderAndModel(ctx, out.currentDriver);
-                if (resolved && cmds && typeof cmds.selectModel === 'function') {
-                  try {
-                    await cmds.selectModel({ sessionId: body.sessionId, ...resolved });
-                    modelSwitched = true;
-                  } catch {}
-                }
+                const sw = await selectLiveModel(ctx, body.sessionId, out.currentDriver);
+                modelSwitched = sw.switched;
               }
               delivery = await promptLiveSession(
                 ctx,
