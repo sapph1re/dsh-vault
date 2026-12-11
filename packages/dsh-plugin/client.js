@@ -252,6 +252,16 @@ window.__ModuleLoader__.load({
   color: #dc2626;
 }
 .dshv-btn.sm { padding: 3px 7px; font-size: 11px; }
+.dshv-link {
+  font-size: 11px;
+  color: #0284c7;
+  text-decoration: none;
+  font-weight: 500;
+  outline: none;
+  border-radius: 4px;
+}
+.dshv-link:hover { text-decoration: underline; }
+.dshv-link:focus-visible { box-shadow: 0 0 0 2px rgba(2,132,199,0.4); }
 
 .dshv-pair-strip {
   display: grid;
@@ -419,12 +429,20 @@ window.__ModuleLoader__.load({
       return `${Math.round(n)}`;
     }
 
-    function formatDaysUntil(iso) {
-      if (!iso) return null;
-      const ms = Date.parse(iso) - Date.now();
-      if (!Number.isFinite(ms)) return null;
-      const days = Math.max(0, Math.ceil(ms / 86_400_000));
-      if (days === 0) return 'today';
+    function formatDaysUntilRenewalDay(dayOfMonth) {
+      const d = Number(dayOfMonth);
+      if (!Number.isInteger(d) || d < 1 || d > 31) return null;
+      const now = new Date();
+      const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+      const daysInMonth = (y, m) => new Date(y, m + 1, 0).getDate();
+      let target = new Date(today.getFullYear(), today.getMonth(), Math.min(d, daysInMonth(today.getFullYear(), today.getMonth())));
+      if (target < today) {
+        const ny = today.getMonth() === 11 ? today.getFullYear() + 1 : today.getFullYear();
+        const nm = (today.getMonth() + 1) % 12;
+        target = new Date(ny, nm, Math.min(d, daysInMonth(ny, nm)));
+      }
+      const days = Math.round((target.getTime() - today.getTime()) / 86_400_000);
+      if (days === 0) return 'renews today';
       return days === 1 ? 'in 1 day' : `in ${days} days`;
     }
 
@@ -1457,6 +1475,8 @@ window.__ModuleLoader__.load({
       const btnRef = useRef(null);
       const [quota, setQuota] = useState(null);
       const [busy, setBusy] = useState(false);
+      const [editingRenewal, setEditingRenewal] = useState(false);
+      const [renewalDraft, setRenewalDraft] = useState('');
       const abortRef = useRef(null);
 
       const loadQuota = useCallback(async (force = false) => {
@@ -1501,7 +1521,7 @@ window.__ModuleLoader__.load({
           : 'info';
       const barColor = sev === 'danger' ? '#dc2626' : sev === 'warn' ? '#d97706' : '#2563eb';
       const pillReadout = available ? formatCreditsCompact(quota.availableCredits) : 'Venice';
-      const resetLabel = formatDaysUntil(quota.nextEpochBegins);
+      const renewalLabel = formatDaysUntilRenewalDay(quota.renewalDay);
 
       const handlePlanSelect = async (credits) => {
         setBusy(true);
@@ -1509,6 +1529,21 @@ window.__ModuleLoader__.load({
           const res = await apiJson('/venice/config', { method: 'POST', body: { monthlyCredits: credits } });
           if (res?.quota) setQuota(res.quota);
           else await loadQuota(true);
+        } catch {} finally {
+          setBusy(false);
+        }
+      };
+
+      const handleSaveRenewalDay = async (e) => {
+        e.preventDefault();
+        const raw = renewalDraft.trim();
+        const day = raw === '' ? null : Number(raw);
+        if (day !== null && (!Number.isInteger(day) || day < 1 || day > 31)) return;
+        setBusy(true);
+        try {
+          const res = await apiJson('/venice/config', { method: 'POST', body: { renewalDay: day } });
+          if (res?.quota) setQuota(res.quota);
+          setEditingRenewal(false);
         } catch {} finally {
           setBusy(false);
         }
@@ -1601,9 +1636,57 @@ window.__ModuleLoader__.load({
                     ),
                     h(
                       'div',
-                      { className: 'dshv-muted', style: { display: 'flex', justifyContent: 'space-between', gap: 6 } },
+                      { className: 'dshv-muted', style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 } },
                       h('span', null, `${usedPct}% of ${formatCreditsCompact(quota.poolCredits)} pool`),
-                      resetLabel ? h('span', null, `↻ ${resetLabel}`) : null
+                      !editingRenewal
+                        ? h(
+                            'button',
+                            {
+                              type: 'button',
+                              style: {
+                                border: 'none',
+                                background: 'transparent',
+                                color: 'inherit',
+                                fontSize: 11,
+                                cursor: 'pointer',
+                                padding: 0,
+                                textDecoration: 'underline',
+                                textDecorationStyle: 'dotted',
+                                textUnderlineOffset: '2px',
+                              },
+                              title: 'Set monthly billing renewal day (1–31)',
+                              onClick: () => {
+                                setRenewalDraft(quota.renewalDay ? String(quota.renewalDay) : '');
+                                setEditingRenewal(true);
+                              },
+                            },
+                            renewalLabel ? `↻ ${renewalLabel}` : 'Set renewal day'
+                          )
+                        : h(
+                            'form',
+                            { onSubmit: handleSaveRenewalDay, style: { display: 'inline-flex', alignItems: 'center', gap: 4 } },
+                            h('input', {
+                              type: 'number',
+                              min: 1,
+                              max: 31,
+                              placeholder: 'Day',
+                              value: renewalDraft,
+                              onChange: (e) => setRenewalDraft(e.target.value),
+                              style: {
+                                width: 46,
+                                height: 22,
+                                fontSize: 11,
+                                padding: '0 5px',
+                                borderRadius: 5,
+                                border: '1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.35))',
+                                background: 'var(--dsw-alias-bg-layer-2, rgba(128,128,128,0.1))',
+                                color: 'var(--dsw-alias-label-primary, inherit)',
+                                outline: 'none',
+                              },
+                            }),
+                            h('button', { type: 'submit', className: 'dshv-btn sm primary', disabled: busy, style: { padding: '2px 6px' } }, 'OK'),
+                            h('button', { type: 'button', className: 'dshv-btn sm', onClick: () => setEditingRenewal(false), style: { padding: '2px 5px' } }, '×')
+                          )
                     ),
                     h('hr', { className: 'dshv-sep' }),
                     h(
@@ -1667,7 +1750,7 @@ window.__ModuleLoader__.load({
                           href: 'https://venice.ai/subscription',
                           target: '_blank',
                           rel: 'noopener noreferrer',
-                          style: { fontSize: 11, color: '#0284c7', textDecoration: 'none', fontWeight: 500 },
+                          className: 'dshv-link',
                         },
                         'venice.ai/subscription ↗'
                       )

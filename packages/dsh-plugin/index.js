@@ -450,12 +450,16 @@ export function apply(ctx) {
           return veniceCache;
         }
 
-        // Load user's saved plan quota from Sidecar preferences (default 22500 = Venice Max 22.5k/mo)
+        // Load user's saved plan quota & optional monthly renewal day from Sidecar preferences
         let monthlyCredits = 22500;
+        let renewalDay = null;
         try {
           const prefRes = await sidecarFetch('/api/preferences', { timeoutMs: 3000 });
           if (Number.isFinite(Number(prefRes?.preferences?.veniceMonthlyCredits))) {
             monthlyCredits = Number(prefRes.preferences.veniceMonthlyCredits);
+          }
+          if (Number.isInteger(Number(prefRes?.preferences?.veniceRenewalDay))) {
+            renewalDay = Number(prefRes.preferences.veniceRenewalDay);
           }
         } catch {}
 
@@ -533,6 +537,7 @@ export function apply(ctx) {
           diemEpochAllocation: num(billingData?.diemEpochAllocation),
           earnedCredits: Math.round(earnedUsd * 100),
           monthlyCredits,
+          renewalDay,
           poolCredits,
           availableCredits,
           usedCredits,
@@ -1445,11 +1450,14 @@ export function apply(ctx) {
             return;
           }
 
-          // Update Venice.ai monthly subscription quota plan (e.g., 7500 Pro+, 22500 Max, custom)
+          // Update Venice.ai monthly subscription quota plan & optional billing renewal day (1..31)
           if (subPath === 'venice/config') {
+            const prefPayload = {};
+            if (body.monthlyCredits !== undefined) prefPayload.veniceMonthlyCredits = body.monthlyCredits;
+            if (body.renewalDay !== undefined) prefPayload.veniceRenewalDay = body.renewalDay;
             const out = await sidecarFetch('/api/preferences', {
               method: 'POST',
-              body: { veniceMonthlyCredits: body.monthlyCredits },
+              body: prefPayload,
             });
             veniceCacheAt = 0;
             const quota = await fetchVeniceQuota({ force: true });

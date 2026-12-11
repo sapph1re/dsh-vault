@@ -195,6 +195,7 @@ export function createSidecarServer({
   const rguardMetrics = new RguardMetricsBuffer();
   const preferencesStore = new AtomicJsonStore(path.join(effectiveStateDir, 'preferences.json'), {
     veniceMonthlyCredits: 22500,
+    veniceRenewalDay: null,
   });
   const inFlightReviews = new Set();
   const reviewErrorCooldownUntil = new Map();
@@ -291,6 +292,17 @@ export function createSidecarServer({
             throw new Error('veniceMonthlyCredits must be between 100 and 10,000,000');
           }
           preferencesStore.data.veniceMonthlyCredits = Math.round(n);
+        }
+        if (body.veniceRenewalDay !== undefined) {
+          if (body.veniceRenewalDay === null || body.veniceRenewalDay === '') {
+            preferencesStore.data.veniceRenewalDay = null;
+          } else {
+            const d = Number(body.veniceRenewalDay);
+            if (!Number.isInteger(d) || d < 1 || d > 31) {
+              throw new Error('veniceRenewalDay must be an integer between 1 and 31');
+            }
+            preferencesStore.data.veniceRenewalDay = d;
+          }
         }
         preferencesStore.save();
         broadcast({ type: 'preferences_updated', preferences: preferencesStore.data });
