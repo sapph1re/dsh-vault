@@ -9,6 +9,7 @@ import { NestedSessionTree } from './sessions.mjs';
 import { NavigatorLlmEvaluator, resolveNavigatorConfig } from './navigator-llm.mjs';
 import { DshLiveBridge } from './dsh-bridge.mjs';
 import { createMcpHandler } from './mcp-server.mjs';
+import { AtomicJsonStore } from './store.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DASHBOARD_HTML = fs.readFileSync(path.join(__dirname, 'dashboard.html'), 'utf8');
@@ -192,6 +193,9 @@ export function createSidecarServer({
   });
 
   const rguardMetrics = new RguardMetricsBuffer();
+  const preferencesStore = new AtomicJsonStore(path.join(effectiveStateDir, 'preferences.json'), {
+    veniceMonthlyCredits: 22500,
+  });
   const inFlightReviews = new Set();
   const reviewErrorCooldownUntil = new Map();
   const mcpHandle = createMcpHandler({ wakeups, copilot, sessions, rguardMetrics, navigatorLlm, bridge });
@@ -269,6 +273,33 @@ export function createSidecarServer({
     if (req.method === 'GET' && url.pathname === '/api/rguard') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ rguard: rguardMetrics.getSnapshot(), summary: rguardMetrics.getSummary() }));
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/preferences') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ preferences: preferencesStore.data }));
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/preferences') {
+      try {
+        const body = await readJsonBody(req);
+        if (body.veniceMonthlyCredits !== undefined) {
+          const n = Number(body.veniceMonthlyCredits);
+          if (!Number.isFinite(n) || n < 100 || n > 10_000_000) {
+            throw new Error('veniceMonthlyCredits must be between 100 and 10,000,000');
+          }
+          preferencesStore.data.veniceMonthlyCredits = Math.round(n);
+        }
+        preferencesStore.save();
+        broadcast({ type: 'preferences_updated', preferences: preferencesStore.data });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, preferences: preferencesStore.data }));
+      } catch (err) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: err.message }));
+      }
       return;
     }
 

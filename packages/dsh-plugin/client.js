@@ -412,6 +412,22 @@ window.__ModuleLoader__.load({
       return `${Math.round(n)}M`;
     }
 
+    function formatCreditsCompact(credits) {
+      if (credits === null || credits === undefined || !Number.isFinite(Number(credits))) return '—';
+      const n = Number(credits);
+      if (n >= 1000) return `${(n / 1000).toFixed(1).replace(/\.0$/, '')}k`;
+      return `${Math.round(n)}`;
+    }
+
+    function formatDaysUntil(iso) {
+      if (!iso) return null;
+      const ms = Date.parse(iso) - Date.now();
+      if (!Number.isFinite(ms)) return null;
+      const days = Math.max(0, Math.ceil(ms / 86_400_000));
+      if (days === 0) return 'today';
+      return days === 1 ? 'in 1 day' : `in ${days} days`;
+    }
+
     function formatCountdownShort(iso) {
       if (!iso) return '';
       const diff = Math.round((Date.parse(iso) - Date.now()) / 1000);
@@ -1430,9 +1446,241 @@ window.__ModuleLoader__.load({
       );
     }
 
-    // ── Unified Header Utilities Cluster (Pair + conditional Wake + RAM Guard) ──
+    // ── Header Venice.ai Subscription Credits Pill + Popover ─────────────────
+    const VENICE_PLANS = [
+      { label: '1k Pro', credits: 1000 },
+      { label: '7.5k Pro+', credits: 7500 },
+      { label: '22.5k Max', credits: 22500 },
+    ];
+
+    function VeniceQuotaControl({ isOpen, onToggleOpen, onClose }) {
+      const btnRef = useRef(null);
+      const [quota, setQuota] = useState(null);
+      const [busy, setBusy] = useState(false);
+      const abortRef = useRef(null);
+
+      const loadQuota = useCallback(async (force = false) => {
+        if (abortRef.current) { try { abortRef.current.abort(); } catch {} }
+        const ac = new AbortController();
+        abortRef.current = ac;
+        if (force) setBusy(true);
+        try {
+          const data = await apiJson(`/venice/quota${force ? '?force=1' : ''}`, { signal: ac.signal });
+          setQuota(data);
+        } catch (err) {
+          if (err?.name !== 'AbortError') {
+            setQuota((prev) => prev || { configured: false });
+          }
+        } finally {
+          if (force) setBusy(false);
+        }
+      }, []);
+
+      useEffect(() => {
+        loadQuota(false);
+        const t = setInterval(() => loadQuota(false), 120_000);
+        return () => {
+          clearInterval(t);
+          if (abortRef.current) { try { abortRef.current.abort(); } catch {} }
+        };
+      }, [loadQuota]);
+
+      useEffect(() => {
+        if (isOpen) loadQuota(false);
+      }, [isOpen, loadQuota]);
+
+      // Completely hidden when no Venice API key is configured!
+      if (!quota || !quota.configured) return null;
+
+      const available = quota.available === true;
+      const usedPct = available ? Number(quota.usedPct ?? 0) : 0;
+      const sev = !available || quota.accessPermitted === false || usedPct >= 95
+        ? 'danger'
+        : usedPct >= 80
+          ? 'warn'
+          : 'info';
+      const barColor = sev === 'danger' ? '#dc2626' : sev === 'warn' ? '#d97706' : '#2563eb';
+      const pillReadout = available ? formatCreditsCompact(quota.availableCredits) : 'Venice';
+      const resetLabel = formatDaysUntil(quota.nextEpochBegins);
+
+      const handlePlanSelect = async (credits) => {
+        setBusy(true);
+        try {
+          const res = await apiJson('/venice/config', { method: 'POST', body: { monthlyCredits: credits } });
+          if (res?.quota) setQuota(res.quota);
+          else await loadQuota(true);
+        } catch {} finally {
+          setBusy(false);
+        }
+      };
+
+      return h(
+        React.Fragment,
+        null,
+        h(
+          'button',
+          {
+            ref: btnRef,
+            type: 'button',
+            className: 'dshv-hdr-pill',
+            'data-dshv-trigger': 'venice',
+            'data-open': String(isOpen),
+            'data-warn': String(sev === 'warn'),
+            'data-danger': String(sev === 'danger' && available),
+            title: available
+              ? `Venice Credits: ${formatCreditsCompact(quota.usedCredits)} used · ${formatCreditsCompact(quota.availableCredits)} available (${usedPct}%)`
+              : `Venice Credits: ${quota.error || 'unavailable'}`,
+            onClick: onToggleOpen,
+          },
+          h('span', { style: { fontSize: 10.5, fontWeight: 700, opacity: 0.72 } }, 'V'),
+          h('span', { className: 'dshv-ram-readout' }, pillReadout),
+          h(
+            'span',
+            { className: 'dshv-ram-mini-track', 'aria-hidden': true },
+            h('span', {
+              className: 'dshv-ram-mini-fill',
+              style: { width: `${available ? Math.max(4, usedPct) : 0}%`, backgroundColor: barColor },
+            })
+          )
+        ),
+        isOpen
+          ? h(
+              PopoverSurface,
+              { anchorRef: btnRef, width: 304, onClose, testId: 'venice' },
+              h(
+                'div',
+                { className: 'dshv-pop-head' },
+                h(
+                  'span',
+                  { className: 'dshv-pop-title' },
+                  'Venice Credits',
+                  quota.apiTier ? h('span', { className: `dshv-badge ${sev}` }, String(quota.apiTier)) : null
+                ),
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'dshv-btn sm',
+                    disabled: busy,
+                    title: 'Refresh Venice balance now',
+                    onClick: () => loadQuota(true),
+                  },
+                  busy ? '…' : '↻'
+                )
+              ),
+
+              !available
+                ? h(
+                    'div',
+                    { className: 'dshv-notice warn' },
+                    h('span', null, quota.error || 'Could not fetch Venice balance.')
+                  )
+                : h(
+                    React.Fragment,
+                    null,
+                    h(
+                      'div',
+                      { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'flex-end', gap: 12 } },
+                      h(
+                        'div',
+                        null,
+                        h('div', { className: 'dshv-role-k' }, 'Used'),
+                        h('div', { className: 'dshv-mono', style: { fontSize: 18, fontWeight: 700, lineHeight: 1.2, marginTop: 2 } }, formatCreditsCompact(quota.usedCredits))
+                      ),
+                      h(
+                        'div',
+                        { style: { textAlign: 'right' } },
+                        h('div', { className: 'dshv-role-k' }, 'Available'),
+                        h('div', { className: 'dshv-mono', style: { fontSize: 18, fontWeight: 700, lineHeight: 1.2, marginTop: 2 } }, formatCreditsCompact(quota.availableCredits))
+                      )
+                    ),
+                    h(
+                      'div',
+                      { className: 'dshv-bar-track', style: { height: 7 } },
+                      h('div', { className: 'dshv-bar-fill', style: { width: `${Math.max(2, usedPct)}%`, backgroundColor: barColor } })
+                    ),
+                    h(
+                      'div',
+                      { className: 'dshv-muted', style: { display: 'flex', justifyContent: 'space-between', gap: 6 } },
+                      h('span', null, `${usedPct}% of ${formatCreditsCompact(quota.poolCredits)} pool`),
+                      resetLabel ? h('span', null, `↻ ${resetLabel}`) : null
+                    ),
+                    h('hr', { className: 'dshv-sep' }),
+                    h(
+                      'div',
+                      null,
+                      h('div', { className: 'dshv-role-k', style: { marginBottom: 5 } }, 'Monthly Plan Baseline'),
+                      h(
+                        'div',
+                        { style: { display: 'flex', gap: 5, flexWrap: 'wrap' } },
+                        VENICE_PLANS.map((p) =>
+                          h(
+                            'button',
+                            {
+                              key: p.credits,
+                              type: 'button',
+                              className: `dshv-btn sm ${quota.monthlyCredits === p.credits ? 'primary' : ''}`,
+                              disabled: busy,
+                              onClick: () => handlePlanSelect(p.credits),
+                            },
+                            p.label
+                          )
+                        )
+                      )
+                    ),
+                    (quota.usd > 0 || quota.diem > 0 || quota.earnedCredits > 0)
+                      ? h(
+                          'div',
+                          { style: { display: 'flex', flexDirection: 'column', gap: 2 } },
+                          h('hr', { className: 'dshv-sep' }),
+                          quota.usd > 0
+                            ? h('div', { className: 'dshv-list-row', style: { padding: '2px 0' } },
+                                h('span', { className: 'dshv-muted' }, 'Pay-as-you-go USD'),
+                                h('span', { className: 'dshv-mono', style: { fontWeight: 600 } }, `$${Number(quota.usd).toFixed(2)}`)
+                              )
+                            : null,
+                          quota.diem > 0
+                            ? h('div', { className: 'dshv-list-row', style: { padding: '2px 0' } },
+                                h('span', { className: 'dshv-muted' }, 'DIEM Balance'),
+                                h('span', { className: 'dshv-mono', style: { fontWeight: 600 } },
+                                  quota.diemEpochAllocation
+                                    ? `${Number(quota.diem).toFixed(2)} / ${quota.diemEpochAllocation}`
+                                    : Number(quota.diem).toFixed(2)
+                                )
+                              )
+                            : null,
+                          quota.earnedCredits > 0
+                            ? h('div', { className: 'dshv-list-row', style: { padding: '2px 0' } },
+                                h('span', { className: 'dshv-muted' }, 'Earned Credits'),
+                                h('span', { className: 'dshv-mono', style: { fontWeight: 600 } }, formatCreditsCompact(quota.earnedCredits))
+                              )
+                            : null
+                        )
+                      : null,
+                    h(
+                      'div',
+                      { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingTop: 2 } },
+                      h('span', { className: 'dshv-muted' }, '100 credits = $1'),
+                      h(
+                        'a',
+                        {
+                          href: 'https://venice.ai/subscription',
+                          target: '_blank',
+                          rel: 'noopener noreferrer',
+                          style: { fontSize: 11, color: '#0284c7', textDecoration: 'none', fontWeight: 500 },
+                        },
+                        'venice.ai/subscription ↗'
+                      )
+                    )
+                  )
+            )
+          : null
+      );
+    }
+
+    // ── Unified Header Utilities Cluster (Pair + conditional Wake + RAM Guard + Venice) ──
     function HeaderUtilitiesCluster({ sessionId, useSessions, ctx, hub }) {
-      const [openPopover, setOpenPopover] = useState(null); // null | 'pair' | 'wake' | 'ram'
+      const [openPopover, setOpenPopover] = useState(null); // null | 'pair' | 'wake' | 'ram' | 'venice'
 
       useEffect(() => {
         setOpenPopover(null);
@@ -1458,6 +1706,11 @@ window.__ModuleLoader__.load({
           hub,
           isOpen: openPopover === 'wake',
           onToggleOpen: () => toggle('wake'),
+          onClose: close,
+        }),
+        h(VeniceQuotaControl, {
+          isOpen: openPopover === 'venice',
+          onToggleOpen: () => toggle('venice'),
           onClose: close,
         }),
         h(RamGuardControl, {

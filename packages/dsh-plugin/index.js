@@ -227,7 +227,7 @@ async function selectLiveModel(ctx, sessionId, rawModel) {
   }
 }
 
-async function promptLiveSession(ctx, sessionId, text) {
+async function promptLiveSession(ctx, sessionId, text, { mode = 'steer' } = {}) {
   if (!sessionId || !text) return { delivered: false, reason: 'missing_session_or_text' };
   const sc = ctx.get('sessionController');
   const cmds = sc?.commands || sc;
@@ -238,7 +238,7 @@ async function promptLiveSession(ctx, sessionId, text) {
     sessionId,
     requestId: randomUUID(),
     content: [{ type: 'text', text }],
-    mode: 'queue',
+    mode,
   };
   try {
     if (sc?.commands && typeof sc.commands.prompt === 'function') {
@@ -246,9 +246,9 @@ async function promptLiveSession(ctx, sessionId, text) {
     } else {
       await sc.prompt(request);
     }
-    return { delivered: true };
+    return { delivered: true, mode };
   } catch (err) {
-    ctx.logger?.warn?.(`[dsh-vault-plugin] promptLiveSession(${sessionId}) failed: ${err.message}`);
+    ctx.logger?.warn?.(`[dsh-vault-plugin] promptLiveSession(${sessionId}, ${mode}) failed: ${err.message}`);
     return { delivered: false, reason: err.message };
   }
 }
@@ -387,8 +387,8 @@ function buildNavigatorContextMessage(verdict, modelSwitched = false, newDriver 
 const RUNTIME_PROMPT_TEXT = [
   '## Autonomous Runtime Capabilities (DSH Vault)',
   '',
-  '1. **Turn & Wakeup Model**: Ending your turn without calling a tool stops execution completely — nobody will resume you automatically. Whenever you start a background job, long build, server, or async wait that you must check later, ALWAYS call `dsh_wakeup_schedule` (`timer`, `process_exit` with PID, or `file_exists`) BEFORE ending your turn.',
-  '2. **Nested Sessions**: For independent sub-tasks that deserve clean isolated context or parallel execution, call `dsh_nested_spawn` to create a real nested child session (it appears directly under your session in the Left Sidebar and has its own context & subagents). Exchange concise messages with `dsh_nested_message`. If you are a nested child session, report completion or blockers upward concisely via `dsh_nested_status`.',
+  '1. **Turn & Wakeup Model**: Ending your turn without calling a tool stops execution completely — nobody will resume you automatically. Whenever you start a background job, long build, server, or async wait that you must check later, ALWAYS call `dsh_wakeup_schedule` (`timer`, `job_pid`, or `file_change`) BEFORE ending your turn.',
+  '2. **Nested Sessions**: For independent sub-tasks that deserve clean isolated context or parallel execution, call `dsh_nested_spawn` to create a real nested child session (it appears directly under your session in the Left Sidebar and has its own context & subagents). Exchange concise messages with `dsh_nested_message`. After spawning nested children, either call `dsh_nested_wait` to wait for their results OR end your turn cleanly (children automatically steer/wake you as soon as they call `dsh_nested_status`). Do NOT pass `dsh_nested_spawn` session IDs to `wait_agent` (that is only for built-in subagents). If you are a nested child session, always report completion or blockers upward via `dsh_nested_status`.',
   '3. **Pair Mode (`Driver ↔ Navigator`)**: Two peer models can oversee this session together. When Pair Mode is active (or requested by the user), call `dsh_pair_charter` once to set a concise goal, acceptance criteria, and constraints. Your tool steps are monitored automatically in the background by the peer Navigator — you do NOT need to report every step manually. Before irreversible external side effects (emails, messages, public posts, destructive deletes/APIs), call `dsh_pair_pre_action_gate`; before finishing a paired task, call `dsh_pair_pre_exit_gate`.',
   '4. **Resource Guard (`rguard`)**: Whole-tree RAM protection is active on this machine. For legitimately memory-heavy commands (builds, compilers, ML, large test suites), wrap them with `ram-allow <GB> --note "<reason>" -- <command>`. Use `dsh_rguard_status` to check current memory or recent OOM stops.',
 ].join('\n');
@@ -399,6 +399,164 @@ export function apply(ctx) {
   let parentByChild = new Map();
   let dshIdByNodeId = new Map();
   let preferredNavigatorCache = null;
+  const nestedStatusWaiters = new Set();
+  const activeNestedWaitParents = new Set();
+
+  // Venice.ai subscription/credits cache (60s TTL, zero secrets ever exposed to browser)
+  const VENICE_CACHE_TTL_MS = 60_000;
+  let veniceCache = null;
+  let veniceCacheAt = 0;
+  let veniceInFlight = null;
+  let veniceBillingDenied = false;
+
+  const resolveVeniceCredentials = async () => {
+    const baseUrl = (process.env.VENICE_BASE_URL || 'https://api.venice.ai/api/v1').replace(/\/$/, '');
+    let apiKey = null;
+    let adminKey = null;
+    try {
+      const creds = ctx.get('credentials');
+      if (creds && typeof creds.resolve === 'function') {
+        const rAdmin = await creds.resolve('VENICE_ADMIN_API_KEY');
+        if (rAdmin?.value) adminKey = String(rAdmin.value).trim();
+        const rKey = await creds.resolve('VENICE_API_KEY');
+        if (rKey?.value) apiKey = String(rKey.value).trim();
+        if (!apiKey && creds.values instanceof Map) {
+          for (const [ref, val] of creds.values.entries()) {
+            if (typeof ref === 'string' && /venice/i.test(ref) && typeof val === 'string' && val.trim()) {
+              apiKey = val.trim();
+              break;
+            }
+          }
+        }
+      }
+    } catch {}
+    if (!adminKey && process.env.VENICE_ADMIN_API_KEY) adminKey = String(process.env.VENICE_ADMIN_API_KEY).trim();
+    if (!apiKey && process.env.VENICE_API_KEY) apiKey = String(process.env.VENICE_API_KEY).trim();
+    return { baseUrl, apiKey: apiKey || adminKey || null, adminKey: adminKey || null };
+  };
+
+  const fetchVeniceQuota = async ({ force = false } = {}) => {
+    if (!force && veniceCache && Date.now() - veniceCacheAt < VENICE_CACHE_TTL_MS) {
+      return veniceCache;
+    }
+    if (veniceInFlight) return veniceInFlight;
+
+    veniceInFlight = (async () => {
+      try {
+        const { baseUrl, apiKey, adminKey } = await resolveVeniceCredentials();
+        if (!apiKey) {
+          veniceCache = { configured: false };
+          veniceCacheAt = Date.now();
+          return veniceCache;
+        }
+
+        // Load user's saved plan quota from Sidecar preferences (default 22500 = Venice Max 22.5k/mo)
+        let monthlyCredits = 22500;
+        try {
+          const prefRes = await sidecarFetch('/api/preferences', { timeoutMs: 3000 });
+          if (Number.isFinite(Number(prefRes?.preferences?.veniceMonthlyCredits))) {
+            monthlyCredits = Number(prefRes.preferences.veniceMonthlyCredits);
+          }
+        } catch {}
+
+        const rlRes = await fetch(`${baseUrl}/api_keys/rate_limits`, {
+          method: 'GET',
+          headers: { authorization: `Bearer ${apiKey}`, accept: 'application/json' },
+          signal: AbortSignal.timeout(8000),
+        });
+        if (!rlRes.ok) {
+          const errText = await rlRes.text().catch(() => '');
+          const errPayload = {
+            configured: true,
+            available: false,
+            error: `Venice API HTTP ${rlRes.status}${errText ? `: ${errText.slice(0, 120)}` : ''}`,
+            monthlyCredits,
+            fetchedAt: new Date().toISOString(),
+          };
+          veniceCache = errPayload;
+          veniceCacheAt = Date.now() - Math.floor(VENICE_CACHE_TTL_MS * 0.6); // retry sooner on error
+          return errPayload;
+        }
+        const rlJson = await rlRes.json();
+        const data = rlJson?.data || rlJson || {};
+        const balances = data.balances || {};
+
+        let billingData = null;
+        if (adminKey || !veniceBillingDenied) {
+          try {
+            const bRes = await fetch(`${baseUrl}/billing/balance`, {
+              method: 'GET',
+              headers: { authorization: `Bearer ${adminKey || apiKey}`, accept: 'application/json' },
+              signal: AbortSignal.timeout(5000),
+            });
+            if (bRes.ok) {
+              billingData = await bRes.json();
+            } else if (bRes.status === 401 || bRes.status === 403) {
+              if (!adminKey) veniceBillingDenied = true;
+            }
+          } catch {}
+        }
+
+        const bObj = billingData?.balances || {};
+        const num = (...vals) => {
+          for (const v of vals) {
+            if (v !== undefined && v !== null && Number.isFinite(Number(v))) return Number(v);
+          }
+          return null;
+        };
+
+        const bundledUsd = num(bObj.bundledCredits, balances.BUNDLED_CREDITS, balances.bundledCredits);
+        const usd = num(bObj.usd, balances.USD, balances.usd) ?? 0;
+        const diem = num(bObj.diem, balances.DIEM, balances.diem) ?? 0;
+        const earnedUsd = num(bObj.earnedCredits, balances.EARNED_CREDITS, balances.earnedCredits) ?? 0;
+
+        // Venice standard rate: $1 USD = 100 credits
+        const hasBundled = bundledUsd !== null;
+        const primaryUsd = hasBundled ? bundledUsd : (usd > 0 ? usd : 0);
+        const availableCredits = Math.max(0, Math.round(primaryUsd * 100));
+        const poolCredits = Math.max(monthlyCredits, availableCredits);
+        const usedCredits = Math.max(0, poolCredits - availableCredits);
+        const usedPct = poolCredits > 0 ? Math.min(100, Math.max(0, Math.round((usedCredits / poolCredits) * 100))) : 0;
+
+        const result = {
+          configured: true,
+          available: true,
+          source: hasBundled ? 'bundled_credits' : 'usd_balance',
+          apiTier: data.apiTier?.id || (data.apiTier?.isCharged ? 'paid' : 'free'),
+          accessPermitted: data.accessPermitted !== false,
+          consumptionCurrency: billingData?.consumptionCurrency || null,
+          bundledUsd: hasBundled ? bundledUsd : null,
+          bundledCredits: hasBundled ? Math.round(bundledUsd * 100) : null,
+          usd,
+          usdCredits: Math.round(usd * 100),
+          diem,
+          diemEpochAllocation: num(billingData?.diemEpochAllocation),
+          earnedCredits: Math.round(earnedUsd * 100),
+          monthlyCredits,
+          poolCredits,
+          availableCredits,
+          usedCredits,
+          usedPct,
+          nextEpochBegins: data.nextEpochBegins || null,
+          fetchedAt: new Date().toISOString(),
+        };
+        veniceCache = result;
+        veniceCacheAt = Date.now();
+        return result;
+      } catch (err) {
+        return {
+          configured: true,
+          available: false,
+          error: err?.message || 'Failed to reach Venice API',
+          fetchedAt: new Date().toISOString(),
+        };
+      } finally {
+        veniceInFlight = null;
+      }
+    })();
+
+    return veniceInFlight;
+  };
 
   const syncBadgesFromSidecar = async () => {
     try {
@@ -569,6 +727,12 @@ export function apply(ctx) {
               activePairSessions.delete(evt.sessionId);
             } else if (evt.type === 'nested_session_spawned' && evt.session?.dshSessionId && evt.session?.parentId) {
               syncBadgesFromSidecar();
+            } else if (evt.type === 'nested_session_updated' && evt.session) {
+              for (const waiter of nestedStatusWaiters) {
+                try { waiter(evt.session); } catch {}
+              }
+            } else if (evt.type === 'preferences_updated') {
+              veniceCacheAt = 0;
             } else if (evt.type === 'wakeup_fired' && evt.wakeup?.sessionId && evt.wakeup.sessionId !== 'default') {
               const wk = evt.wakeup;
               const msg = `[WAKEUP:${wk.id}] (${wk.reason})\n${wk.prompt}`;
@@ -741,17 +905,117 @@ export function apply(ctx) {
           method: 'POST',
           body: { sessionId: sid, status: args.status, summary: args.summary },
         });
-        // Deliver concise upward report straight into live parent DSH session!
+        // Deliver concise upward report straight into live parent DSH session via `steer`
+        // (unblocks wait_agent immediately and wakes idle parent; skipped if parent is actively inside dsh_nested_wait!)
         let parentDelivery = null;
         const parentDshId = parentByChild.get(sid) || (String(node.parentId || '').startsWith('session-') ? node.parentId : null);
-        if (parentDshId && ['done', 'blocked', 'failed'].includes(args.status)) {
+        if (parentDshId && ['done', 'blocked', 'failed'].includes(args.status) && !activeNestedWaitParents.has(parentDshId)) {
           parentDelivery = await promptLiveSession(
             ctx,
             parentDshId,
-            `[NESTED CHILD ${args.status.toUpperCase()}: ${node.title} (${sid})]\n${args.summary}`
+            `[NESTED CHILD ${args.status.toUpperCase()}: ${node.title} (${sid})]\n${args.summary}`,
+            { mode: 'steer' }
           );
         }
         return { summary: `Reported status "${args.status}" for ${sid}${parentDelivery?.delivered ? ' (parent notified)' : ''}.`, data: node };
+      },
+    }));
+
+    registerSafe(makeTool({
+      name: 'dsh_nested_wait',
+      description: 'Wait for one ("any") or all ("all") nested child sessions spawned via dsh_nested_spawn to reach done, blocked, or failed. Returns immediately if already finished. NEVER use wait_agent for nested sessions — use this tool or end your turn cleanly.',
+      properties: {
+        session_ids: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional list of nested child session IDs to wait for (defaults to all active children of THIS session).',
+        },
+        wait_for: {
+          type: 'string',
+          enum: ['any', 'all'],
+          description: 'Return as soon as "any" child finishes (default) or when "all" children finish.',
+        },
+        timeout_seconds: {
+          type: 'number',
+          description: 'Maximum wait time in seconds (default 180, max 600).',
+        },
+      },
+      required: [],
+      presentCall: (a) => ({ card: 'generic', title: 'Wait for nested sessions', kind: 'read', rawInput: a.wait_for || 'any' }),
+      execute: async (args, exec) => {
+        const parentSid = exec?.agent?.id;
+        const waitFor = args.wait_for === 'all' ? 'all' : 'any';
+        const timeoutSec = Math.max(1, Math.min(600, Number(args.timeout_seconds || 180)));
+        const terminal = new Set(['done', 'blocked', 'failed']);
+
+        const fetchTargets = async () => {
+          const data = await sidecarFetch(`/api/badges`, { timeoutMs: 5000 });
+          const badges = data.badges || {};
+          const requested = Array.isArray(args.session_ids) && args.session_ids.length > 0 ? new Set(args.session_ids) : null;
+          const matches = [];
+          for (const [sid, info] of Object.entries(badges)) {
+            const n = info?.nested;
+            if (!n?.isNestedChild) continue;
+            if (requested) {
+              if (requested.has(sid) || requested.has(n.nodeId)) matches.push({ sid, ...n });
+            } else if (parentSid && (n.parentDshSessionId === parentSid || n.parentId === parentSid)) {
+              matches.push({ sid, ...n });
+            }
+          }
+          return matches;
+        };
+
+        const checkDone = (list) => {
+          if (list.length === 0) return { satisfied: true, finished: [], pending: [] };
+          const finished = list.filter((c) => terminal.has(c.status));
+          const pending = list.filter((c) => !terminal.has(c.status));
+          const satisfied = waitFor === 'all' ? pending.length === 0 : finished.length > 0;
+          return { satisfied, finished, pending };
+        };
+
+        const initial = await fetchTargets();
+        const initCheck = checkDone(initial);
+        if (initCheck.satisfied) {
+          return {
+            summary: initial.length === 0
+              ? 'No nested child sessions found for this session.'
+              : `${initCheck.finished.length}/${initial.length} nested session(s) already finished.`,
+            data: { timedOut: false, finished: initCheck.finished, pending: initCheck.pending },
+          };
+        }
+
+        const targetIds = new Set(initial.flatMap((c) => [c.sid, c.nodeId].filter(Boolean)));
+        if (parentSid) activeNestedWaitParents.add(parentSid);
+        return await new Promise((resolve) => {
+          let settled = false;
+          const finish = async (timedOut) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            nestedStatusWaiters.delete(onUpdate);
+            if (parentSid) activeNestedWaitParents.delete(parentSid);
+            exec?.signal?.removeEventListener?.('abort', onAbort);
+            const latest = await fetchTargets().catch(() => initial);
+            const finalCheck = checkDone(latest);
+            resolve({
+              summary: timedOut
+                ? `Timed out after ${timeoutSec}s (${finalCheck.finished.length}/${latest.length} finished, ${finalCheck.pending.length} still running).`
+                : `${finalCheck.finished.length}/${latest.length} nested session(s) finished.`,
+              data: { timedOut, finished: finalCheck.finished, pending: finalCheck.pending },
+            });
+          };
+          const onUpdate = async (sessionNode) => {
+            if (!terminal.has(sessionNode?.status)) return;
+            const idMatch = targetIds.has(sessionNode.id) || (sessionNode.dshSessionId && targetIds.has(sessionNode.dshSessionId));
+            if (!idMatch) return;
+            const latest = await fetchTargets().catch(() => initial);
+            if (checkDone(latest).satisfied) finish(false);
+          };
+          const onAbort = () => finish(true);
+          const timer = setTimeout(() => finish(true), timeoutSec * 1000);
+          nestedStatusWaiters.add(onUpdate);
+          exec?.signal?.addEventListener?.('abort', onAbort, { once: true });
+        });
       },
     }));
 
@@ -1053,6 +1317,13 @@ export function apply(ctx) {
             return;
           }
 
+          if (req.method === 'GET' && subPath === 'venice/quota') {
+            const force = url.searchParams.get('force') === '1';
+            const data = await fetchVeniceQuota({ force });
+            sendJson(res, 200, data);
+            return;
+          }
+
           if (req.method === 'GET' && subPath === 'badges') {
             try {
               const data = await sidecarFetch('/api/badges', { timeoutMs: 5000 });
@@ -1171,6 +1442,18 @@ export function apply(ctx) {
             });
             if (body.navigatorModel) preferredNavigatorCache = body.navigatorModel;
             sendJson(res, 200, out);
+            return;
+          }
+
+          // Update Venice.ai monthly subscription quota plan (e.g., 7500 Pro+, 22500 Max, custom)
+          if (subPath === 'venice/config') {
+            const out = await sidecarFetch('/api/preferences', {
+              method: 'POST',
+              body: { veniceMonthlyCredits: body.monthlyCredits },
+            });
+            veniceCacheAt = 0;
+            const quota = await fetchVeniceQuota({ force: true });
+            sendJson(res, 200, { ...out, quota });
             return;
           }
 

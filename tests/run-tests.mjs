@@ -1319,4 +1319,170 @@ await test('dsh-plugin v2: registers systemPrompt, 9 auto-bound host tools, and 
   }
 });
 
+// 22. Host Plugin v2.1: steer delivery unblocks wait_agent, dsh_nested_wait resolves live, and Venice.ai subscription quota API
+await test('dsh-plugin v2.1: steer delivery, dsh_nested_wait live resolution, and Venice.ai credits quota calculation', async () => {
+  const { apply } = await import(path.join(REPO_ROOT, 'packages', 'dsh-plugin', 'index.js'));
+  const httpMod = await import('node:http');
+  const tmpState = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-vault-v21-test-'));
+  const sidecar = createSidecarServer({ port: 0, stateDir: tmpState });
+  const sidecarPort = await sidecar.start();
+
+  // Mock local Venice API server returning BUNDLED_CREDITS: 142.0 ($142 = 14.2k credits remaining on 22.5k Max plan)
+  const veniceMock = httpMod.createServer((req, res) => {
+    if (req.url === '/api_keys/rate_limits') {
+      assert.equal(req.headers.authorization, 'Bearer test-venice-key');
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        data: {
+          accessPermitted: true,
+          apiTier: { id: 'paid', isCharged: true },
+          balances: { USD: 5.5, DIEM: 0, BUNDLED_CREDITS: 142.0 },
+          nextEpochBegins: new Date(Date.now() + 17 * 86_400_000).toISOString(),
+        },
+      }));
+      return;
+    }
+    if (req.url === '/billing/balance') {
+      res.writeHead(401, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Admin API key required' }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  const venicePort = await new Promise((resolve) => veniceMock.listen(0, '127.0.0.1', () => resolve(veniceMock.address().port)));
+
+  const prevSidecar = process.env.DSH_VAULT_SIDECAR_URL;
+  const prevTok = process.env.DSH_VAULT_SIDECAR_TOKEN;
+  const prevVeniceUrl = process.env.VENICE_BASE_URL;
+  const prevVeniceKey = process.env.VENICE_API_KEY;
+  process.env.DSH_VAULT_SIDECAR_URL = `http://127.0.0.1:${sidecarPort}`;
+  delete process.env.DSH_VAULT_SIDECAR_TOKEN;
+  process.env.VENICE_BASE_URL = `http://127.0.0.1:${venicePort}`;
+  delete process.env.VENICE_API_KEY;
+
+  const tools = new Map();
+  const promptCalls = [];
+  const disposers = [];
+  let webHandler = null;
+  let childCounter = 0;
+
+  const fakeCtx = {
+    logger: { warn: () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d); },
+    inject: (deps, fn) => {
+      if (deps.includes('tools')) fn({ tools: { register: (t) => tools.set(t.name, t) } });
+      if (deps.includes('webServer')) {
+        fn({
+          connection: { requestRejection: () => undefined },
+          effect: (eFn) => { const d = eFn(); if (typeof d === 'function') disposers.push(d); },
+          webServer: { register: ({ handler }) => { webHandler = handler; return () => {}; } },
+        });
+      }
+    },
+    on: () => {},
+    get: (key) => {
+      if (key === 'credentials') {
+        return {
+          resolve: async (ref) => (ref === 'VENICE_API_KEY' ? { value: 'test-venice-key', source: 'file' } : undefined),
+        };
+      }
+      if (key === 'sessionController') {
+        return {
+          commands: {
+            create: async () => ({ sessionId: `session-child-${++childCounter}` }),
+            rename: async () => {},
+            selectModel: async () => {},
+            prompt: async (req) => { promptCalls.push(req); },
+          },
+        };
+      }
+      if (key === 'workspaceRegistry') return { list: () => [], get: () => null };
+      return null;
+    },
+  };
+
+  const { EventEmitter } = await import('node:events');
+  const invokeRoute = (method, reqPath, body = null) => new Promise((resolve) => {
+    const req = new EventEmitter();
+    req.method = method;
+    req.url = reqPath;
+    req.headers = body ? { 'content-type': 'application/json' } : {};
+    let statusCode = 200;
+    let raw = '';
+    const res = {
+      headersSent: false,
+      writableEnded: false,
+      writeHead: (sc) => { statusCode = sc; res.headersSent = true; },
+      end: (chunk = '') => { raw += chunk; res.writableEnded = true; resolve({ statusCode, json: raw ? JSON.parse(raw) : {} }); },
+      on: () => {},
+    };
+    webHandler(req, res);
+    if (body !== null) {
+      req.emit('data', Buffer.from(JSON.stringify(body)));
+    }
+    req.emit('end');
+  });
+
+  try {
+    apply(fakeCtx);
+    assert.ok(tools.has('dsh_nested_wait'), 'Expected dsh_nested_wait tool to be registered');
+
+    // Wait briefly for host SSE connection to attach to sidecar
+    await new Promise((r) => setTimeout(r, 150));
+
+    const parentExec = { agent: { id: 'session-master-steer', options: { cwd: tmpState } } };
+    const sp = await tools.get('dsh_nested_spawn').execute({ title: 'Worker A', goal: 'Audit', run_now: true }, parentExec);
+    assert.equal(sp.ok, true);
+    const childId = JSON.parse(sp.data).dshSessionId;
+
+    // 1. Child reports status when parent is NOT inside dsh_nested_wait -> MUST deliver with mode: 'steer' (never 'queue'!)
+    const stRes = await tools.get('dsh_nested_status').execute({ status: 'done', summary: 'All clear' }, { agent: { id: childId } });
+    assert.equal(stRes.ok, true);
+    const parentPrompt = promptCalls.find((p) => p.sessionId === 'session-master-steer');
+    assert.ok(parentPrompt, 'Parent should receive upward child report');
+    assert.equal(parentPrompt.mode, 'steer', 'Child reports MUST use mode: steer to unblock wait_agent!');
+
+    // 2. Spawn Worker B and test live dsh_nested_wait resolution via SSE
+    const spB = await tools.get('dsh_nested_spawn').execute({ title: 'Worker B', goal: 'Bench', run_now: true }, parentExec);
+    const childB = JSON.parse(spB.data).dshSessionId;
+    const waitPromise = tools.get('dsh_nested_wait').execute({ session_ids: [childB], wait_for: 'all', timeout_seconds: 5 }, parentExec);
+    setTimeout(() => {
+      tools.get('dsh_nested_status').execute({ status: 'done', summary: 'Bench passed' }, { agent: { id: childB } });
+    }, 120);
+    const waitOut = await waitPromise;
+    assert.equal(waitOut.ok, true);
+    const waitData = JSON.parse(waitOut.data);
+    assert.equal(waitData.timedOut, false);
+    assert.equal(waitData.finished.length, 1);
+    assert.equal(waitData.finished[0].summary, 'Bench passed');
+
+    // 3. Venice.ai quota endpoint via ctx.credentials (142.0 USD = 14.2k available out of 22.5k Max -> 8.3k used = 37%)
+    const q1 = await invokeRoute('GET', '/dsh-vault-api/venice/quota');
+    assert.equal(q1.statusCode, 200);
+    assert.equal(q1.json.configured, true);
+    assert.equal(q1.json.available, true);
+    assert.equal(q1.json.availableCredits, 14200);
+    assert.equal(q1.json.usedCredits, 8300);
+    assert.equal(q1.json.usedPct, 37);
+    assert.equal(q1.json.usd, 5.5);
+
+    // 4. Switching monthly plan baseline to 7.5k Pro+ persists and recalculates cleanly (rollover pool >= available)
+    const cfg = await invokeRoute('POST', '/dsh-vault-api/venice/config', { monthlyCredits: 7500 });
+    assert.equal(cfg.statusCode, 200);
+    assert.equal(cfg.json.quota.monthlyCredits, 7500);
+    assert.equal(cfg.json.quota.poolCredits, 14200);
+    assert.equal(cfg.json.quota.usedCredits, 0);
+  } finally {
+    for (const d of disposers) { try { d(); } catch {} }
+    await new Promise((r) => veniceMock.close(r));
+    if (prevSidecar === undefined) delete process.env.DSH_VAULT_SIDECAR_URL; else process.env.DSH_VAULT_SIDECAR_URL = prevSidecar;
+    if (prevTok === undefined) delete process.env.DSH_VAULT_SIDECAR_TOKEN; else process.env.DSH_VAULT_SIDECAR_TOKEN = prevTok;
+    if (prevVeniceUrl === undefined) delete process.env.VENICE_BASE_URL; else process.env.VENICE_BASE_URL = prevVeniceUrl;
+    if (prevVeniceKey === undefined) delete process.env.VENICE_API_KEY; else process.env.VENICE_API_KEY = prevVeniceKey;
+    await sidecar.stop();
+    fs.rmSync(tmpState, { recursive: true, force: true });
+  }
+});
+
 console.log(`\nSummary: ${passed} passed, ${skipped} skipped.`);
