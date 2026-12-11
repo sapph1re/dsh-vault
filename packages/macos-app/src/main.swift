@@ -232,8 +232,10 @@ final class VaultController: ObservableObject {
     @Published var errorBanner: String? = nil
 
     var activeProcess: Process? = nil
+    var suppressReopenOnTermination: Bool = false
     var onMenuStateChange: (() -> Void)? = nil
     var onHideWindow: (() -> Void)? = nil
+    var onShowWindow: (() -> Void)? = nil
 
     init() {
         loadSavedPrefs()
@@ -408,6 +410,7 @@ final class VaultController: ObservableObject {
 
         let vaultName = URL(fileURLWithPath: selectedVault).deletingPathExtension().lastPathComponent
         isLaunching = true
+        suppressReopenOnTermination = false
         activeSessionIsEncrypted = true
         activeVaultName = vaultName
         onMenuStateChange?()
@@ -453,6 +456,10 @@ final class VaultController: ObservableObject {
                     self.showLogDrawer = true
                 }
                 self.appendLog("Vault locked & detached (exit \(p.terminationStatus)).")
+                if !self.suppressReopenOnTermination {
+                    self.onShowWindow?()
+                }
+                self.suppressReopenOnTermination = false
             }
         }
 
@@ -479,6 +486,7 @@ final class VaultController: ObservableObject {
         guard activeProcess == nil else { return }
 
         isLaunching = true
+        suppressReopenOnTermination = false
         activeSessionIsEncrypted = false
         activeVaultName = "Standard (~/.dsh)"
         onMenuStateChange?()
@@ -523,6 +531,10 @@ final class VaultController: ObservableObject {
                     self.showLogDrawer = true
                 }
                 self.appendLog("Standard (~/.dsh) session stopped (exit \(p.terminationStatus)).")
+                if !self.suppressReopenOnTermination {
+                    self.onShowWindow?()
+                }
+                self.suppressReopenOnTermination = false
             }
         }
 
@@ -588,6 +600,7 @@ final class VaultController: ObservableObject {
     }
 
     func stopSyncOnQuit() {
+        suppressReopenOnTermination = true
         guard let proc = activeProcess, proc.isRunning else { return }
         proc.terminate()
         let deadline = Date().addingTimeInterval(5.0)
@@ -1367,6 +1380,7 @@ final class DshVaultAppDelegate: NSObject, NSApplicationDelegate {
 
         vm.onMenuStateChange = { [weak self] in self?.syncMenuBar() }
         vm.onHideWindow = { [weak self] in self?.window.orderOut(nil) }
+        vm.onShowWindow = { [weak self] in self?.showManagerWindow() }
         syncMenuBar()
 
         window.makeKeyAndOrderFront(nil)
@@ -1491,6 +1505,7 @@ final class DshVaultAppDelegate: NSObject, NSApplicationDelegate {
     @objc func handleSleepOrLock(_ note: Notification) {
         // Only auto-lock encrypted APFS vaults on sleep/lock — never kill unencrypted standard sessions!
         guard vm.autoLockOnSleep, vm.activeVaultName != nil, vm.activeSessionIsEncrypted else { return }
+        vm.suppressReopenOnTermination = true
         vm.appendLog("System event (\(note.name.rawValue)) — auto-locking vault...")
         vm.lockActiveVault()
     }
