@@ -458,8 +458,9 @@ export function apply(ctx) {
           if (Number.isFinite(Number(prefRes?.preferences?.veniceMonthlyCredits))) {
             monthlyCredits = Number(prefRes.preferences.veniceMonthlyCredits);
           }
-          if (Number.isInteger(Number(prefRes?.preferences?.veniceRenewalDay))) {
-            renewalDay = Number(prefRes.preferences.veniceRenewalDay);
+          const rawDay = prefRes?.preferences?.veniceRenewalDay;
+          if (rawDay !== null && rawDay !== undefined && Number.isInteger(Number(rawDay)) && Number(rawDay) >= 1 && Number(rawDay) <= 31) {
+            renewalDay = Number(rawDay);
           }
         } catch {}
 

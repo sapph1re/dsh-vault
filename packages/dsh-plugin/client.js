@@ -1543,6 +1543,7 @@ window.__ModuleLoader__.load({
         try {
           const res = await apiJson('/venice/config', { method: 'POST', body: { renewalDay: day } });
           if (res?.quota) setQuota(res.quota);
+          else await loadQuota(true);
           setEditingRenewal(false);
         } catch {} finally {
           setBusy(false);
