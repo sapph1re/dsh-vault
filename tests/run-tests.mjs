@@ -11,6 +11,7 @@ import { createSidecarServer } from '../packages/sidecar/src/index.mjs';
 import { runConfigAudit, parseTopLevelEntries } from '../packages/upgrade-audit/src/audit-config.mjs';
 import { resolveDshInstallation } from '../packages/vault/src/dsh-paths.mjs';
 import { snapshotLeakSurfaces, diffLeakSurfaces } from '../packages/vault/src/leak-audit.mjs';
+import { applyReversibleOverlay, stripOverlayFromPatch } from '../packages/vault/src/launcher.mjs';
 import {
   recoverWorkspaceJsonIfNeeded,
   backupWorkspaceJsonIfHealthy,
@@ -887,6 +888,33 @@ print("RC:", c.wait(), flush=True)
     try { rootB.kill('SIGKILL'); } catch {}
     await sidecar.stop();
     fs.rmSync(tmpState, { recursive: true, force: true });
+  }
+});
+
+// 17. Standard (~/.dsh) plain mode: reversible overlay preserves user cordis.patch.yml byte-for-byte & keeps in-session edits
+await test('plain mode: applyReversibleOverlay appends MCP/privacy overlay and cleanly restores user config on exit', () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-vault-plain-test-'));
+  const desktopDir = path.join(tmpHome, 'profiles', 'desktop');
+  const patchPath = path.join(desktopDir, 'cordis.patch.yml');
+  const originalYaml = '# User custom config\n- id: agent-default-model\n  config:\n    provider: venice\n    model: glm-5-3-flash-uncensored\n';
+  try {
+    fs.mkdirSync(desktopDir, { recursive: true });
+    fs.writeFileSync(patchPath, originalYaml, 'utf8');
+
+    const restore = applyReversibleOverlay(tmpHome, { sidecarUrl: 'http://127.0.0.1:43118' });
+    const withOverlay = fs.readFileSync(patchPath, 'utf8');
+    assert.ok(withOverlay.startsWith(originalYaml.trimEnd()));
+    assert.ok(withOverlay.includes('dsh_vault'));
+    assert.ok(withOverlay.includes('tool-session-control'));
+
+    restore();
+    const restoredYaml = fs.readFileSync(patchPath, 'utf8');
+    assert.equal(restoredYaml, originalYaml, 'Restored cordis.patch.yml must match user original exactly');
+
+    // Second check: calling stripOverlayFromPatch on an untouched file is a safe no-op
+    assert.equal(stripOverlayFromPatch(patchPath), false);
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
   }
 });
 

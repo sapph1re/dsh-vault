@@ -6,7 +6,7 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { resolveDshInstallation } from '../src/dsh-paths.mjs';
 import { computeMountPoint, listMountedVaults, normalizeBundlePath, unmountSparsebundle } from '../src/apfs.mjs';
-import { initVault, openVault, REPO_ROOT } from '../src/launcher.mjs';
+import { initVault, openVault, openPlain, REPO_ROOT } from '../src/launcher.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -56,6 +56,8 @@ Commands:
   init <vault-path> [--size 50g] [--import-existing]   Create a new AES-256 APFS encrypted vault
   open <vault-path> [--web] [--no-sidecar]             Unlock vault, start sidecar & DeepSeek Harness (auto-locks on quit)
                     [--max-mem-mb 4096] [--max-disk-write-mb 2048] [--port 43118]
+  plain [--web] [--no-sidecar] [--no-watchdog]         Launch Standard (~/.dsh, unencrypted) with Sidecar + rguard + watchdog + ram-allow
+        [--max-mem-mb 4096] [--max-disk-write-mb 2048] [--port 43118]
   lock <vault-path>                                    Force-unmount & lock a vault
   status                                               Show installed dsh, rguard, and mounted vaults
   audit                                                Run privacy & upstream upgrade audit
@@ -136,6 +138,20 @@ async function main() {
       enableSidecar: !flags['no-sidecar'],
       enableMenubar: !flags['no-menubar'],
       lockOnSleep: !flags['no-lock-on-sleep'],
+      guardAgentBash: !flags['no-rguard-bash'],
+      enableWatchdog: !flags['no-watchdog'],
+      sidecarPort: Number(flags.port || 43118),
+      maxMemMB: Number(flags['max-mem-mb'] || 4096),
+      maxDiskWriteMB: Number(flags['max-disk-write-mb'] || 2048),
+      allowMaxGB: Number(flags['allow-max-gb'] || 24),
+    });
+    return;
+  }
+
+  if (cmd === 'plain') {
+    await openPlain({
+      mode: flags.web ? 'web' : 'desktop',
+      enableSidecar: !flags['no-sidecar'],
       guardAgentBash: !flags['no-rguard-bash'],
       enableWatchdog: !flags['no-watchdog'],
       sidecarPort: Number(flags.port || 43118),

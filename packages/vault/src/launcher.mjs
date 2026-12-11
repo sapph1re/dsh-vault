@@ -27,6 +27,65 @@ const SIDECAR_ENTRY = path.join(REPO_ROOT, 'packages', 'sidecar', 'src', 'index.
 
 const OVERLAY_MARKER = '# ── dsh-vault enforced privacy hardening overlay ──';
 
+export function stripOverlayFromPatch(patchPath) {
+  if (!fs.existsSync(patchPath)) return false;
+  const existing = fs.readFileSync(patchPath, 'utf8');
+  const markerIdx = existing.indexOf(OVERLAY_MARKER);
+  if (markerIdx === -1) return false;
+  const prefix = existing.slice(0, markerIdx).trimEnd();
+  if (prefix.length === 0) {
+    fs.writeFileSync(patchPath, '', { mode: 0o600 });
+  } else {
+    fs.writeFileSync(patchPath, `${prefix}\n`, { mode: 0o600 });
+  }
+  return true;
+}
+
+/**
+ * Non-destructively appends the dsh-vault MCP + privacy overlay block to an existing
+ * unencrypted `~/.dsh` profile, and returns a `restore()` callback that removes ONLY
+ * our fenced overlay block on exit (preserving 100% of user settings above it, including
+ * any edits made during the session!).
+ */
+export function applyReversibleOverlay(dshHome, { sidecarUrl = 'http://127.0.0.1:43118' } = {}) {
+  const basePatch = fs.readFileSync(PRIVACY_PATCH_PATH, 'utf8');
+  const overlayBlock = `${OVERLAY_MARKER}\n${basePatch}\n# Sidecar dashboard URL (open in Right Sidebar -> Browser tab): ${sidecarUrl}\n`;
+  const touched = [];
+
+  for (const profile of ['desktop', 'web']) {
+    const profileDir = path.join(dshHome, 'profiles', profile);
+    const patchPath = path.join(profileDir, 'cordis.patch.yml');
+    if (!fs.existsSync(profileDir) && profile === 'web') continue;
+    fs.mkdirSync(profileDir, { recursive: true, mode: 0o700 });
+
+    const existedBefore = fs.existsSync(patchPath);
+    const existing = existedBefore ? fs.readFileSync(patchPath, 'utf8') : '';
+    const markerIdx = existing.indexOf(OVERLAY_MARKER);
+    const prefix = (markerIdx !== -1 ? existing.slice(0, markerIdx) : existing).trimEnd();
+    const updated = prefix ? `${prefix}\n\n${overlayBlock}` : overlayBlock;
+    fs.writeFileSync(patchPath, updated, { mode: 0o600 });
+    touched.push({ patchPath, existedBefore });
+  }
+
+  let restored = false;
+  return () => {
+    if (restored) return;
+    restored = true;
+    for (const { patchPath, existedBefore } of touched) {
+      try {
+        if (!existedBefore) {
+          const cur = fs.existsSync(patchPath) ? fs.readFileSync(patchPath, 'utf8') : '';
+          if (cur.trimStart().startsWith(OVERLAY_MARKER)) {
+            fs.unlinkSync(patchPath);
+            continue;
+          }
+        }
+        stripOverlayFromPatch(patchPath);
+      } catch {}
+    }
+  };
+}
+
 function installPrivacyProfile(dshHome, { importFromDefaultHome = false, sidecarUrl = 'http://127.0.0.1:43118' } = {}) {
   const basePatch = fs.readFileSync(PRIVACY_PATCH_PATH, 'utf8');
   const overlayBlock = `${OVERLAY_MARKER}\n${basePatch}\n# Sidecar dashboard URL (open in Right Sidebar -> Browser tab): ${sidecarUrl}\n`;
@@ -329,6 +388,152 @@ export async function openVault({
   }
 
   // Start whole-tree RAM watchdog (covers bash, Python, MCP servers, browsers, Electron helpers, & ram-allow units)
+  if (enableWatchdog && process.platform === 'darwin' && dshProc.pid && fs.existsSync(RGUARD_WATCHDOG_BIN)) {
+    const wdArgs = [
+      '--root-pid', String(dshProc.pid),
+      '--term-mb', String(maxMemMB),
+      '--allow-dir', allowDir,
+      '--allow-max-gb', String(allowMaxGB),
+      ...(enableSidecar ? ['--telemetry-url', sidecarUrl] : []),
+    ];
+    watchdogProc = spawn(RGUARD_WATCHDOG_BIN, wdArgs, {
+      env: sanitizedBaseEnv,
+      stdio: ['ignore', 'ignore', 'pipe'],
+    });
+    watchdogProc.stderr.on('data', (d) => process.stderr.write(d));
+    console.log(`[dsh-vault] Whole-tree RAM watchdog active (pid ${watchdogProc.pid}, root ${dshProc.pid}, term ${maxMemMB} MB, ram-allow cap ${allowMaxGB} GB).`);
+  }
+
+  await new Promise((resolve) => {
+    dshProc.on('close', () => resolve());
+    dshProc.on('error', (err) => {
+      console.error(`[dsh-vault] Failed to run DeepSeek Harness: ${err.message}`);
+      resolve();
+    });
+  });
+
+  await cleanup('app-exit');
+}
+
+/**
+ * Launch DeepSeek Harness in Standard (unencrypted `~/.dsh`) mode with the full dsh-vault
+ * runtime suite attached: Sidecar (MCP, Wakeups, Driver↔Navigator, Nested Sessions),
+ * per-command `rguard` bash shim, whole-tree `rguard-watchdog`, and `ram-allow`.
+ * Uses a reversible overlay on `~/.dsh/profiles/desktop/cordis.patch.yml` that is cleanly
+ * stripped on exit so standalone DeepSeek Harness launches remain untouched.
+ */
+export async function openPlain({
+  mode = 'desktop',
+  enableSidecar = true,
+  guardAgentBash = true,
+  enableWatchdog = true,
+  sidecarPort = 43118,
+  maxMemMB = 4096,
+  maxDiskWriteMB = 2048,
+  allowMaxGB = 24,
+  dshHome = path.join(os.homedir(), '.dsh'),
+} = {}) {
+  const dsh = resolveDshInstallation();
+  if (mode === 'desktop' && !dsh.electronBin) {
+    throw new Error(`DeepSeek Harness.app not found at ${dsh.appPath}. Install it or pass --web.`);
+  }
+  if (mode === 'web' && !dsh.cliBin) {
+    throw new Error(`Bundled dsh CLI not found inside ${dsh.appPath}.`);
+  }
+
+  const plainStateDir = path.join(os.homedir(), '.config', 'dsh-vault', 'plain-sidecar');
+  const allowDir = path.join(plainStateDir, 'ram-allow');
+  fs.mkdirSync(allowDir, { recursive: true, mode: 0o700 });
+
+  const sidecarUrl = `http://127.0.0.1:${sidecarPort}`;
+  const restoreOverlay = applyReversibleOverlay(dshHome, { sidecarUrl });
+
+  const sanitizedBaseEnv = { ...process.env };
+  delete sanitizedBaseEnv.DSH_VAULT_PASSPHRASE;
+
+  let sidecarProc = null;
+  let watchdogProc = null;
+  let dshProc = null;
+  let cleanupPromise = null;
+
+  const cleanup = (reason) => {
+    if (cleanupPromise) return cleanupPromise;
+    cleanupPromise = (async () => {
+      console.log(`\n[dsh-vault] Stopping standard (~/.dsh) session (${reason})...`);
+      if (watchdogProc && !watchdogProc.killed) {
+        try { watchdogProc.kill('SIGTERM'); } catch {}
+      }
+      if (dshProc && !dshProc.killed) {
+        try { dshProc.kill('SIGTERM'); } catch {}
+      }
+      if (sidecarProc && !sidecarProc.killed) {
+        try { sidecarProc.kill('SIGTERM'); } catch {}
+      }
+      await new Promise((r) => setTimeout(r, 300));
+      restoreOverlay();
+      console.log(`[dsh-vault] Standard session stopped; restored ~/.dsh profile cleanly.`);
+    })();
+    return cleanupPromise;
+  };
+
+  process.on('SIGINT', async () => { await cleanup('SIGINT'); process.exit(0); });
+  process.on('SIGTERM', async () => { await cleanup('SIGTERM'); process.exit(0); });
+
+  if (enableSidecar) {
+    sidecarProc = spawn(process.execPath, [SIDECAR_ENTRY], {
+      env: {
+        ...sanitizedBaseEnv,
+        DSH_VAULT_SIDECAR_PORT: String(sidecarPort),
+        DSH_VAULT_STATE_DIR: plainStateDir,
+        DSH_VAULT_WORKSPACE: os.homedir(),
+        DSH_HOME: dshHome,
+        ...(dsh.cliBin ? { DSH_CLI_BIN: dsh.cliBin } : {}),
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    sidecarProc.stdout.on('data', (d) => process.stdout.write(`[sidecar] ${d}`));
+    sidecarProc.stderr.on('data', (d) => process.stderr.write(`[sidecar] ${d}`));
+    const ready = await waitForSidecar(sidecarUrl);
+    if (ready) {
+      console.log(`[dsh-vault] Sidecar ready (Standard mode): ${sidecarUrl}`);
+      console.log(`[dsh-vault] Sidecar MCP endpoint: ${sidecarUrl}/mcp`);
+    }
+  }
+
+  const childEnv = {
+    ...sanitizedBaseEnv,
+    DSH_HOME: dshHome,
+    HISTFILE: '/dev/null',
+    DSH_TELEMETRY_MODE: 'DISABLED',
+    DSH_PRODUCT_ANALYTICS_OTLP_URL: '',
+    DSH_VAULT_STATE_DIR: plainStateDir,
+    DSH_VAULT_SIDECAR_URL: sidecarUrl,
+    RGUARD_MAX_MEM_MB: String(maxMemMB),
+    RGUARD_MAX_DISK_WRITE_MB: String(maxDiskWriteMB),
+    RGUARD_ALLOW_DIR: allowDir,
+    RGUARD_ALLOW_MAX_GB: String(allowMaxGB),
+    RGUARD_TELEMETRY_URL: `${sidecarUrl}/api/rguard/event`,
+  };
+  if (fs.existsSync(RGUARD_BIN)) {
+    childEnv.RGUARD_BIN = RGUARD_BIN;
+    const extraPath = guardAgentBash && fs.existsSync(RGUARD_SHIMS_DIR)
+      ? `${RGUARD_SHIMS_DIR}:${path.dirname(RGUARD_BIN)}`
+      : path.dirname(RGUARD_BIN);
+    childEnv.PATH = `${extraPath}:${childEnv.PATH || ''}`;
+  }
+
+  console.log(`[dsh-vault] Launching DeepSeek Harness (${dsh.version || 'unknown'}) in Standard (~/.dsh) ${mode} mode...`);
+
+  if (mode === 'desktop') {
+    dshProc = spawn(dsh.electronBin, [], { env: childEnv, stdio: 'inherit' });
+  } else {
+    dshProc = spawn(
+      dsh.cliBin,
+      ['--profile', 'web', '--patch', PRIVACY_PATCH_PATH],
+      { env: childEnv, stdio: 'inherit' }
+    );
+  }
+
   if (enableWatchdog && process.platform === 'darwin' && dshProc.pid && fs.existsSync(RGUARD_WATCHDOG_BIN)) {
     const wdArgs = [
       '--root-pid', String(dshProc.pid),

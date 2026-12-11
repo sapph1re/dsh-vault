@@ -54,12 +54,44 @@ struct VaultRegistry: Codable {
     var lastSelected: String?
 }
 
+enum LaunchMode: String, Codable, CaseIterable {
+    case encrypted = "Encrypted Vault"
+    case standard = "Standard (~/.dsh)"
+}
+
 struct UserPrefs: Codable {
     var ramLimitMB: String = "4096"
     var diskLimitMB: String = "2048"
     var autoLockOnSleep: Bool = true
     var enableSidecar: Bool = true
     var guardAgentBash: Bool = true
+    var launchMode: LaunchMode = .encrypted
+
+    init(
+        ramLimitMB: String = "4096",
+        diskLimitMB: String = "2048",
+        autoLockOnSleep: Bool = true,
+        enableSidecar: Bool = true,
+        guardAgentBash: Bool = true,
+        launchMode: LaunchMode = .encrypted
+    ) {
+        self.ramLimitMB = ramLimitMB
+        self.diskLimitMB = diskLimitMB
+        self.autoLockOnSleep = autoLockOnSleep
+        self.enableSidecar = enableSidecar
+        self.guardAgentBash = guardAgentBash
+        self.launchMode = launchMode
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.ramLimitMB = (try? c.decode(String.self, forKey: .ramLimitMB)) ?? "4096"
+        self.diskLimitMB = (try? c.decode(String.self, forKey: .diskLimitMB)) ?? "2048"
+        self.autoLockOnSleep = (try? c.decode(Bool.self, forKey: .autoLockOnSleep)) ?? true
+        self.enableSidecar = (try? c.decode(Bool.self, forKey: .enableSidecar)) ?? true
+        self.guardAgentBash = (try? c.decode(Bool.self, forKey: .guardAgentBash)) ?? true
+        self.launchMode = (try? c.decode(LaunchMode.self, forKey: .launchMode)) ?? .encrypted
+    }
 }
 
 final class VaultStore {
@@ -151,7 +183,7 @@ func resolveNodeBinary() -> String {
 // MARK: - Observable App Model
 
 enum MainTab: String, CaseIterable {
-    case unlock = "Unlock"
+    case unlock = "Launch"
     case create = "New Vault"
 }
 
@@ -166,6 +198,7 @@ final class VaultController: ObservableObject {
     let sidecarUrl = "http://127.0.0.1:43118"
 
     @Published var selectedTab: MainTab = .unlock
+    @Published var launchMode: LaunchMode = .encrypted { didSet { persistPrefs() } }
     @Published var vaults: [String] = []
     @Published var selectedVault: String = ""
     @Published var unlockPassphrase: String = ""
@@ -189,6 +222,7 @@ final class VaultController: ObservableObject {
 
     // Runtime state
     @Published var activeVaultName: String? = nil
+    @Published var activeSessionIsEncrypted: Bool = true
     @Published var isLaunching: Bool = false
     @Published var isLocking: Bool = false
     @Published var auditState: AuditBadgeState = .idle
@@ -216,6 +250,7 @@ final class VaultController: ObservableObject {
         autoLockOnSleep = p.autoLockOnSleep
         enableSidecar = p.enableSidecar
         guardAgentBash = p.guardAgentBash
+        launchMode = p.launchMode
         isHydratingPrefs = false
     }
 
@@ -226,7 +261,8 @@ final class VaultController: ObservableObject {
             diskLimitMB: sanitizePositiveInt(diskLimitMB, fallback: lastValidDiskMB),
             autoLockOnSleep: autoLockOnSleep,
             enableSidecar: enableSidecar,
-            guardAgentBash: guardAgentBash
+            guardAgentBash: guardAgentBash,
+            launchMode: launchMode
         )
         store.savePrefs(p)
     }
@@ -372,6 +408,7 @@ final class VaultController: ObservableObject {
 
         let vaultName = URL(fileURLWithPath: selectedVault).deletingPathExtension().lastPathComponent
         isLaunching = true
+        activeSessionIsEncrypted = true
         activeVaultName = vaultName
         onMenuStateChange?()
         appendLog("Unlocking \(vaultName) & launching DeepSeek Harness...")
@@ -437,6 +474,77 @@ final class VaultController: ObservableObject {
         }
     }
 
+    func launchStandard() {
+        errorBanner = nil
+        guard activeProcess == nil else { return }
+
+        isLaunching = true
+        activeSessionIsEncrypted = false
+        activeVaultName = "Standard (~/.dsh)"
+        onMenuStateChange?()
+        appendLog("Launching DeepSeek Harness in Standard (~/.dsh) mode with Sidecar + rguard + watchdog...")
+
+        var args = [
+            "\(repoRoot)/packages/vault/bin/dsh-vault.mjs",
+            "plain",
+            "--max-mem-mb", ramLimitMB.isEmpty ? "4096" : ramLimitMB,
+            "--max-disk-write-mb", diskLimitMB.isEmpty ? "2048" : diskLimitMB,
+        ]
+        if !enableSidecar { args.append("--no-sidecar") }
+        if !guardAgentBash { args.append("--no-rguard-bash") }
+
+        let proc = buildNodeProcess(args: args)
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = pipe
+        pipe.fileHandleForReading.readabilityHandler = { [weak self] fh in
+            let data = fh.availableData
+            if data.isEmpty { return }
+            if let text = String(data: data, encoding: .utf8) {
+                Task { @MainActor in
+                    self?.appendLog(text, raw: true)
+                }
+            }
+        }
+
+        proc.terminationHandler = { [weak self] p in
+            pipe.fileHandleForReading.readabilityHandler = nil
+            Task { @MainActor in
+                guard let self = self else { return }
+                let wasUserStop = self.isLocking
+                self.activeProcess = nil
+                self.activeVaultName = nil
+                self.activeSessionIsEncrypted = true
+                self.isLaunching = false
+                self.isLocking = false
+                self.onMenuStateChange?()
+                if p.terminationStatus != 0 && !wasUserStop {
+                    self.errorBanner = "Standard session exited with status \(p.terminationStatus). Check Activity Log."
+                    self.showLogDrawer = true
+                }
+                self.appendLog("Standard (~/.dsh) session stopped (exit \(p.terminationStatus)).")
+            }
+        }
+
+        do {
+            try proc.run()
+            activeProcess = proc
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { [weak self] in
+                guard let self = self else { return }
+                self.isLaunching = false
+                if self.activeProcess != nil {
+                    self.onHideWindow?()
+                }
+            }
+        } catch {
+            activeVaultName = nil
+            activeSessionIsEncrypted = true
+            isLaunching = false
+            onMenuStateChange?()
+            errorBanner = error.localizedDescription
+        }
+    }
+
     func lockActiveVault() {
         guard !isLocking else { return }
         guard let proc = activeProcess, proc.isRunning else {
@@ -446,23 +554,25 @@ final class VaultController: ObservableObject {
             onMenuStateChange?()
             return
         }
+        let wasEncrypted = activeSessionIsEncrypted
         isLocking = true
         onMenuStateChange?()
-        appendLog("Locking & unmounting active vault...")
+        appendLog(wasEncrypted ? "Locking & unmounting active vault..." : "Stopping Standard (~/.dsh) session...")
         proc.terminate()
 
-        // Safety fallback: if cleanup ever hangs >8s, force-reset UI & run `dsh-vault lock`
+        // Safety fallback: if cleanup ever hangs >8s, force-reset UI (& run `dsh-vault lock` for encrypted vaults)
         let vaultToLock = selectedVault
         DispatchQueue.main.asyncAfter(deadline: .now() + 8.0) { [weak self] in
             guard let self = self, self.isLocking else { return }
             if let p = self.activeProcess, p.isRunning {
                 kill(p.processIdentifier, SIGKILL)
             }
-            if !vaultToLock.isEmpty {
+            if wasEncrypted && !vaultToLock.isEmpty {
                 self.runNodeTask(args: ["\(self.repoRoot)/packages/vault/bin/dsh-vault.mjs", "lock", vaultToLock]) { _ in }
             }
             self.activeProcess = nil
             self.activeVaultName = nil
+            self.activeSessionIsEncrypted = true
             self.isLocking = false
             self.onMenuStateChange?()
         }
@@ -715,85 +825,126 @@ struct VaultManagerView: View {
     }
 
     var statusPill: some View {
-        let unlocked = vm.activeVaultName != nil
+        let active = vm.activeVaultName != nil
+        let isEnc = vm.activeSessionIsEncrypted
+        let accent: Color = !active ? Color.secondary : (isEnc ? Color.green : Color.cyan)
+        let label: String = !active ? "Locked" : (isEnc ? "Unlocked · \(vm.activeVaultName!)" : "Standard · ~/.dsh")
         return HStack(spacing: 5) {
             Circle()
-                .fill(unlocked ? Color.green : Color.secondary.opacity(0.7))
+                .fill(active ? accent : Color.secondary.opacity(0.7))
                 .frame(width: 6, height: 6)
-            Text(unlocked ? "Unlocked · \(vm.activeVaultName!)" : "Locked")
+            Text(label)
                 .font(.system(size: 10.5, weight: .medium))
-                .foregroundStyle(unlocked ? Color.green : Color.secondary)
+                .foregroundStyle(accent)
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 3)
-        .background(Capsule().fill((unlocked ? Color.green : Color.white).opacity(0.10)))
+        .background(Capsule().fill((active ? accent : Color.white).opacity(0.11)))
     }
 
-    // MARK: Unlock Tab
+    // MARK: Launch Tab (Encrypted Vault or Standard ~/.dsh)
 
     var unlockTab: some View {
         VStack(spacing: 12) {
             GlassCard {
                 VStack(alignment: .leading, spacing: 12) {
-                    // Vault selector row
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Label("Encrypted Vault", systemImage: "externaldrive.badge.checkmark")
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            Button { vm.addExistingVault() } label: {
-                                Label("Add Existing…", systemImage: "folder.badge.plus")
-                                    .font(.system(size: 11, weight: .medium))
-                            }
-                            .buttonStyle(.plain)
-                            .foregroundStyle(.cyan)
-                        }
-
-                        if vm.vaults.isEmpty {
-                            HStack {
-                                Text("No vaults found yet.")
-                                    .font(.system(size: 12.5))
-                                    .foregroundStyle(.secondary)
-                                Spacer()
-                                Button("Create First Vault") { vm.selectedTab = .create }
-                                    .font(.system(size: 11.5, weight: .medium))
-                            }
-                            .padding(.vertical, 4)
-                        } else {
-                            Picker("", selection: $vm.selectedVault) {
-                                ForEach(vm.vaults, id: \.self) { path in
-                                    Text(URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent + "  —  " + abbreviatePath(path))
-                                        .tag(path)
-                                }
-                            }
-                            .labelsHidden()
-                            .frame(maxWidth: .infinity)
+                    // Launch mode switcher
+                    Picker("", selection: $vm.launchMode) {
+                        ForEach(LaunchMode.allCases, id: \.self) { m in
+                            Text(m.rawValue).tag(m)
                         }
                     }
+                    .pickerStyle(.segmented)
+                    .disabled(vm.activeVaultName != nil)
 
-                    Divider().opacity(0.25)
+                    if vm.launchMode == .encrypted {
+                        // Vault selector row
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Label("Encrypted Vault", systemImage: "externaldrive.badge.checkmark")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Button { vm.addExistingVault() } label: {
+                                    Label("Add Existing…", systemImage: "folder.badge.plus")
+                                        .font(.system(size: 11, weight: .medium))
+                                }
+                                .buttonStyle(.plain)
+                                .foregroundStyle(.cyan)
+                            }
 
-                    // Passphrase input
-                    VStack(alignment: .leading, spacing: 6) {
-                        Label("Passphrase", systemImage: "key.fill")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(.secondary)
-
-                        HStack(spacing: 8) {
-                            SecureField("Enter APFS vault passphrase", text: $vm.unlockPassphrase)
-                                .textFieldStyle(.plain)
-                                .font(.system(size: 13))
-                                .focused($focusedField, equals: .passphrase)
-                                .onSubmit { vm.unlockAndLaunch() }
-                                .disabled(vm.activeVaultName != nil)
+                            if vm.vaults.isEmpty {
+                                HStack {
+                                    Text("No vaults found yet.")
+                                        .font(.system(size: 12.5))
+                                        .foregroundStyle(.secondary)
+                                    Spacer()
+                                    Button("Create First Vault") { vm.selectedTab = .create }
+                                        .font(.system(size: 11.5, weight: .medium))
+                                }
+                                .padding(.vertical, 4)
+                            } else {
+                                Picker("", selection: $vm.selectedVault) {
+                                    ForEach(vm.vaults, id: \.self) { path in
+                                        Text(URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent + "  —  " + abbreviatePath(path))
+                                            .tag(path)
+                                    }
+                                }
+                                .labelsHidden()
+                                .frame(maxWidth: .infinity)
+                            }
                         }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 8)
+
+                        Divider().opacity(0.25)
+
+                        // Passphrase input
+                        VStack(alignment: .leading, spacing: 6) {
+                            Label("Passphrase", systemImage: "key.fill")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(.secondary)
+
+                            HStack(spacing: 8) {
+                                SecureField("Enter APFS vault passphrase", text: $vm.unlockPassphrase)
+                                    .textFieldStyle(.plain)
+                                    .font(.system(size: 13))
+                                    .focused($focusedField, equals: .passphrase)
+                                    .onSubmit { vm.unlockAndLaunch() }
+                                    .disabled(vm.activeVaultName != nil)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
+                            .background(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill(Color.black.opacity(0.32))
+                                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.white.opacity(0.12), lineWidth: 1))
+                            )
+                        }
+                    } else {
+                        // Standard unencrypted ~/.dsh mode card
+                        VStack(alignment: .leading, spacing: 7) {
+                            HStack(spacing: 8) {
+                                Image(systemName: "folder.badge.gearshape")
+                                    .font(.system(size: 16))
+                                    .foregroundStyle(.teal)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Standard Unencrypted Environment (~/.dsh)")
+                                        .font(.system(size: 12.5, weight: .semibold))
+                                    Text("No passphrase needed · Uses your normal projects & ~/.dsh sessions")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            Text("Attaches Sidecar (MCP · Wakeups · Driver↔Nav · Nested Sessions), per-command rguard, whole-tree RAM watchdog & ram-allow. Restores ~/.dsh cleanly on exit.")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary.opacity(0.9))
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                         .background(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .fill(Color.black.opacity(0.32))
-                                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.white.opacity(0.12), lineWidth: 1))
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .fill(Color.teal.opacity(0.08))
+                                .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Color.teal.opacity(0.24), lineWidth: 1))
                         )
                     }
                 }
@@ -825,12 +976,14 @@ struct VaultManagerView: View {
 
                     Divider().opacity(0.22)
 
-                    Toggle(isOn: $vm.autoLockOnSleep) {
-                        Label("Auto-lock & unmount on Sleep or Screen Lock", systemImage: "moon.zzz.fill")
-                            .font(.system(size: 12))
+                    if vm.launchMode == .encrypted {
+                        Toggle(isOn: $vm.autoLockOnSleep) {
+                            Label("Auto-lock & unmount on Sleep or Screen Lock", systemImage: "moon.zzz.fill")
+                                .font(.system(size: 12))
+                        }
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
                     }
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
 
                     Toggle(isOn: $vm.enableSidecar) {
                         Label("Start Sidecar (MCP · Wakeups · Driver↔Nav · Sessions)", systemImage: "sparkles")
@@ -840,7 +993,7 @@ struct VaultManagerView: View {
                     .controlSize(.small)
 
                     Toggle(isOn: $vm.guardAgentBash) {
-                        Label("Auto-guard all agent bash commands with rguard", systemImage: "shield.lefthalf.filled")
+                        Label("Auto-guard bash commands (+ Whole-Tree Watchdog & ram-allow)", systemImage: "shield.lefthalf.filled")
                             .font(.system(size: 12))
                     }
                     .toggleStyle(.switch)
@@ -856,10 +1009,14 @@ struct VaultManagerView: View {
                             if vm.isLocking {
                                 ProgressView().controlSize(.small)
                             } else {
-                                Image(systemName: "lock.fill")
+                                Image(systemName: vm.activeSessionIsEncrypted ? "lock.fill" : "stop.circle.fill")
                             }
-                            Text(vm.isLocking ? "Locking & Auditing..." : "Lock & Unmount Now")
-                                .fontWeight(.semibold)
+                            Text(
+                                vm.isLocking
+                                    ? (vm.activeSessionIsEncrypted ? "Locking & Auditing..." : "Stopping Session...")
+                                    : (vm.activeSessionIsEncrypted ? "Lock & Unmount Now" : "Stop Standard Session")
+                            )
+                            .fontWeight(.semibold)
                         }
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 10)
@@ -872,14 +1029,16 @@ struct VaultManagerView: View {
                     .disabled(vm.isLocking)
                     .opacity(vm.isLocking ? 0.7 : 1.0)
 
-                    Button { vm.openEncryptedWorkspace() } label: {
-                        Label("Vault Dir", systemImage: "folder.fill")
-                            .font(.system(size: 12, weight: .medium))
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 10)
-                            .background(RoundedRectangle(cornerRadius: 10).fill(Color.white.opacity(0.09)))
+                    if vm.activeSessionIsEncrypted {
+                        Button { vm.openEncryptedWorkspace() } label: {
+                            Label("Vault Dir", systemImage: "folder.fill")
+                                .font(.system(size: 12, weight: .medium))
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 10)
+                                .background(RoundedRectangle(cornerRadius: 10).fill(Color.white.opacity(0.09)))
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
 
                     Button { vm.openDashboard() } label: {
                         Label("Panel", systemImage: "rectangle.grid.2x2")
@@ -889,7 +1048,7 @@ struct VaultManagerView: View {
                             .background(RoundedRectangle(cornerRadius: 10).fill(Color.white.opacity(0.09)))
                     }
                     .buttonStyle(.plain)
-                } else {
+                } else if vm.launchMode == .encrypted {
                     Button { vm.unlockAndLaunch() } label: {
                         HStack(spacing: 7) {
                             if vm.isLaunching {
@@ -915,6 +1074,31 @@ struct VaultManagerView: View {
                     .buttonStyle(.plain)
                     .disabled(vm.vaults.isEmpty || vm.isLaunching)
                     .opacity(vm.vaults.isEmpty ? 0.45 : 1.0)
+                } else {
+                    Button { vm.launchStandard() } label: {
+                        HStack(spacing: 7) {
+                            if vm.isLaunching {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Image(systemName: "play.fill")
+                            }
+                            Text(vm.isLaunching ? "Launching..." : "Launch Standard DeepSeek Harness")
+                                .fontWeight(.semibold)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 10)
+                        .background(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(LinearGradient(
+                                    colors: [Color(red: 0.07, green: 0.66, blue: 0.56), Color(red: 0.09, green: 0.58, blue: 0.78)],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                ))
+                        )
+                        .shadow(color: Color.teal.opacity(0.25), radius: 10, y: 3)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(vm.isLaunching)
                 }
 
                 Button { vm.runPrivacyAudit() } label: {
@@ -1172,6 +1356,7 @@ final class DshVaultAppDelegate: NSObject, NSApplicationDelegate {
     var window: NSWindow!
     var statusItem: NSStatusItem!
     var statusHeaderItem: NSMenuItem!
+    var launchStandardMenuItem: NSMenuItem!
     var autoLockMenuItem: NSMenuItem!
     var lockMenuItem: NSMenuItem!
 
@@ -1234,6 +1419,10 @@ final class DshVaultAppDelegate: NSObject, NSApplicationDelegate {
         showItem.target = self
         menu.addItem(showItem)
 
+        launchStandardMenuItem = NSMenuItem(title: "Launch Standard (~/.dsh, Unencrypted)", action: #selector(launchStandardFromMenu), keyEquivalent: "s")
+        launchStandardMenuItem.target = self
+        menu.addItem(launchStandardMenuItem)
+
         let wsItem = NSMenuItem(title: "Open Encrypted Workspace (~/DSH-Vault-Active)", action: #selector(openWorkspace), keyEquivalent: "w")
         wsItem.target = self
         menu.addItem(wsItem)
@@ -1266,14 +1455,21 @@ final class DshVaultAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func syncMenuBar() {
-        let unlocked = vm.activeVaultName != nil
+        let active = vm.activeVaultName != nil
+        let isEnc = vm.activeSessionIsEncrypted
         if let btn = statusItem.button {
             btn.title = ""
-            btn.image = makeVaultMenubarIcon(unlocked: unlocked)
-            btn.toolTip = unlocked ? "DSH Vault — Unlocked: \(vm.activeVaultName!)" : "DSH Vault — All Vaults Locked"
+            btn.image = makeVaultMenubarIcon(unlocked: active)
+            btn.toolTip = !active
+                ? "DSH Vault — All Vaults Locked"
+                : (isEnc ? "DSH Vault — Unlocked: \(vm.activeVaultName!)" : "DSH Vault — Running Standard (~/.dsh)")
         }
-        statusHeaderItem?.title = unlocked ? "DSH Vault · Unlocked (\(vm.activeVaultName!))" : "DSH Vault · All Vaults Locked"
-        lockMenuItem?.isEnabled = unlocked
+        statusHeaderItem?.title = !active
+            ? "DSH Vault · All Vaults Locked"
+            : (isEnc ? "DSH Vault · Unlocked (\(vm.activeVaultName!))" : "DSH Vault · Standard (~/.dsh)")
+        launchStandardMenuItem?.isEnabled = !active
+        lockMenuItem?.title = (active && !isEnc) ? "Stop Standard Session" : "Lock & Unmount Vault Now"
+        lockMenuItem?.isEnabled = active
         autoLockMenuItem?.state = vm.autoLockOnSleep ? .on : .off
     }
 
@@ -1293,9 +1489,15 @@ final class DshVaultAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc func handleSleepOrLock(_ note: Notification) {
-        guard vm.autoLockOnSleep, vm.activeVaultName != nil else { return }
+        // Only auto-lock encrypted APFS vaults on sleep/lock — never kill unencrypted standard sessions!
+        guard vm.autoLockOnSleep, vm.activeVaultName != nil, vm.activeSessionIsEncrypted else { return }
         vm.appendLog("System event (\(note.name.rawValue)) — auto-locking vault...")
         vm.lockActiveVault()
+    }
+
+    @objc func launchStandardFromMenu() {
+        vm.launchMode = .standard
+        vm.launchStandard()
     }
 
     @objc func showManagerWindow() {
@@ -1326,7 +1528,7 @@ final class DshVaultAppDelegate: NSObject, NSApplicationDelegate {
 }
 
 if CommandLine.arguments.contains("--version") {
-    print("DSH Vault GUI 0.4.0")
+    print("DSH Vault GUI 0.5.0")
     exit(0)
 }
 
