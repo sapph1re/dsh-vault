@@ -86,15 +86,19 @@ window.__ModuleLoader__.load({
 
 /* Inline mini RAM progress bar inside header pill */
 .dshv-ram-mini-track {
-  width: 28px;
+  display: inline-flex;
+  align-items: stretch;
+  width: 30px;
   height: 5px;
   border-radius: 999px;
-  background: rgba(128,128,128,0.24);
+  background: rgba(128,128,128,0.28);
   overflow: hidden;
   flex-shrink: 0;
 }
 .dshv-ram-mini-fill {
+  display: block;
   height: 100%;
+  min-width: 0;
   border-radius: 999px;
   transition: width 0.25s ease, background-color 0.25s ease;
 }
