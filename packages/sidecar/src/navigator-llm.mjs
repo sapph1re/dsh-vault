@@ -127,12 +127,28 @@ export class NavigatorLlmEvaluator {
     };
   }
 
-  async evaluate({ reason, digest, pendingGate = null }) {
+  setModel(model) {
+    if (!model || typeof model !== 'string') return;
+    this.config.model = model.trim();
+  }
+
+  async evaluate({ reason, digest, pendingGate = null, model = null }) {
     if (!this.config.configured) {
       return {
         skipped: true,
         reason: 'Navigator LLM not configured (set NAVIGATOR_BASE_URL + NAVIGATOR_MODEL, or VENICE_API_KEY / OPENROUTER_API_KEY).',
       };
+    }
+
+    // Per-charter model override: strip matching provider prefix (e.g. "venice/z-ai-glm-5-3" -> "z-ai-glm-5-3")
+    let targetModel = this.config.model;
+    const candidate = model || digest?.navigatorModel;
+    if (candidate && typeof candidate === 'string' && candidate !== 'default' && candidate !== 'model-a' && candidate !== 'model-b') {
+      const trimmed = candidate.trim();
+      const prefix = `${this.config.provider}/`;
+      targetModel = this.config.provider !== 'openrouter' && trimmed.startsWith(prefix)
+        ? trimmed.slice(prefix.length)
+        : trimmed;
     }
 
     const userPayload = {
@@ -150,7 +166,7 @@ export class NavigatorLlmEvaluator {
       method: 'POST',
       headers,
       body: JSON.stringify({
-        model: this.config.model,
+        model: targetModel,
         temperature: 0.1,
         max_tokens: 512,
         messages: [

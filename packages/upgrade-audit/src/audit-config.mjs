@@ -146,8 +146,23 @@ export function runConfigAudit({ cliBin, patchPath = PATCH_PATH } = {}) {
       (standaloneMcp && !standaloneMcp.disabled)
     );
 
+    // Verify all upstream host & client UI contracts required by `@dsh-vault/dsh-plugin`
+    const requiredNativeContracts = [
+      /@deepseek-ai\/dsh-host-webserver/,
+      /@deepseek-ai\/dsh-api-session-controller/,
+      /@deepseek-ai\/dsh-api-workspace-controller/,
+      /@deepseek-ai\/dsh-client-modules/,
+      /@deepseek-ai\/dsh-client-ui-sidebar-right/,
+      /@deepseek-ai\/dsh-client-ui-workspace/,
+      /@deepseek-ai\/dsh-client-ui-conversation/,
+    ];
+    const missingNativeContracts = requiredNativeContracts
+      .filter((pat) => !entries.some((e) => !e.disabled && pat.test(e.name || '')))
+      .map((pat) => pat.source);
+    const nativePluginContractsOk = missingNativeContracts.length === 0;
+
     return {
-      ok: telemetryViolations.length === 0 && fsLeaks.length === 0 && sessionControlOk && vaultMcpOk,
+      ok: telemetryViolations.length === 0 && fsLeaks.length === 0 && sessionControlOk && vaultMcpOk && nativePluginContractsOk,
       cliBin: bin,
       dshVersion: detected.version || 'unknown',
       totalTopLevelPlugins: entries.length,
@@ -156,6 +171,8 @@ export function runConfigAudit({ cliBin, patchPath = PATCH_PATH } = {}) {
       fsLeaks,
       sessionControlEnabled: sessionControl ? !sessionControl.disabled : 'not-in-web-profile',
       vaultMcpMounted: vaultMcpOk,
+      nativePluginContractsOk,
+      missingNativeContracts,
     };
   } finally {
     fs.rmSync(tmpHome, { recursive: true, force: true });

@@ -10,19 +10,82 @@ export class PeerCopilotEngine {
   constructor(stateDir, onEvent = () => {}) {
     this.store = new AtomicJsonStore(path.join(stateDir, 'copilot.json'), {
       activeCharterId: null,
+      chartersBySession: {},
       charters: {},
       gates: [],
       verdicts: [],
     });
+    if (!this.store.data.chartersBySession) {
+      this.store.data.chartersBySession = {};
+    }
     this.onEvent = onEvent;
   }
 
-  getState() {
+  getCharterForSession(sessionId) {
+    if (!sessionId) {
+      return this.store.data.activeCharterId
+        ? this.store.data.charters[this.store.data.activeCharterId] || null
+        : null;
+    }
+    const cid = this.store.data.chartersBySession[sessionId];
+    if (cid && this.store.data.charters[cid]) {
+      return this.store.data.charters[cid];
+    }
+    // Fallback scan if charter was created with sessionId directly
+    const found = Object.values(this.store.data.charters)
+      .filter((c) => c.sessionId === sessionId && c.status !== 'completed')
+      .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))[0];
+    return found || null;
+  }
+
+  getBadgesBySession() {
+    const out = {};
+    for (const c of Object.values(this.store.data.charters)) {
+      if (!c.sessionId || c.status === 'completed') continue;
+      const pendingGates = this.store.data.gates.filter(
+        (g) => g.charterId === c.id && g.status === 'pending'
+      ).length;
+      out[c.sessionId] = {
+        charterId: c.id,
+        hasCharter: true,
+        status: c.status,
+        driverModel: c.driverModel,
+        navigatorModel: c.navigatorModel,
+        pendingGates,
+        swapCount: c.swapCount,
+      };
+    }
+    return out;
+  }
+
+  getState({ sessionId = null } = {}) {
+    if (sessionId) {
+      const active = this.getCharterForSession(sessionId);
+      const activeId = active && active.status !== 'completed' ? active.id : null;
+      const sessionCharterIds = new Set(
+        Object.values(this.store.data.charters)
+          .filter((c) => c.sessionId === sessionId)
+          .map((c) => c.id)
+      );
+      return {
+        sessionId,
+        activeCharter: activeId ? active : null,
+        charters: Object.values(this.store.data.charters).filter((c) => c.sessionId === sessionId),
+        pendingGates: this.store.data.gates.filter(
+          (g) => g.status === 'pending' && activeId && g.charterId === activeId
+        ),
+        recentVerdicts: this.store.data.verdicts
+          .filter((v) => v.sessionId === sessionId || sessionCharterIds.has(v.charterId))
+          .slice(0, 30),
+      };
+    }
+
     const active = this.store.data.activeCharterId
       ? this.store.data.charters[this.store.data.activeCharterId] || null
       : null;
     return {
-      activeCharter: active,
+      sessionId: null,
+      activeCharter: active && active.status !== 'completed' ? active : null,
       charters: Object.values(this.store.data.charters),
       pendingGates: this.store.data.gates.filter((g) => g.status === 'pending'),
       recentVerdicts: this.store.data.verdicts.slice(0, 30),
@@ -30,6 +93,9 @@ export class PeerCopilotEngine {
   }
 
   createCharter({
+    sessionId = null,
+    workspaceId = null,
+    workspacePath = null,
     title,
     goal,
     acceptanceCriteria = [],
@@ -40,22 +106,43 @@ export class PeerCopilotEngine {
     cadenceSteps = DEFAULT_CADENCE_STEPS,
   }) {
     if (!goal) throw new Error('goal is required');
+    // Auto-complete any previous active charter for the same sessionId & cancel its stale pending gates
+    if (sessionId) {
+      for (const prev of Object.values(this.store.data.charters)) {
+        if (prev.sessionId === sessionId && prev.status !== 'completed') {
+          prev.status = 'completed';
+          for (const g of this.store.data.gates) {
+            if (g.charterId === prev.id && g.status === 'pending') {
+              g.status = 'cancelled';
+              g.decisionNote = 'Superseded by new Task Charter';
+              g.resolvedAt = new Date().toISOString();
+            }
+          }
+        }
+      }
+    }
+
     const id = `ch-${crypto.randomBytes(4).toString('hex')}`;
+    const safeCriteria = Array.isArray(acceptanceCriteria) ? acceptanceCriteria.map((s) => String(s)) : [];
+    const safeConstraints = Array.isArray(constraints) ? constraints.map((s) => String(s)) : [];
     const charter = {
       id,
-      title: title || goal.slice(0, 72),
-      goal,
-      acceptanceCriteria: acceptanceCriteria.map((text, idx) => ({
+      sessionId: sessionId || null,
+      workspaceId: workspaceId || null,
+      workspacePath: workspacePath || null,
+      title: String(title || String(goal).slice(0, 72)),
+      goal: String(goal),
+      acceptanceCriteria: safeCriteria.map((text, idx) => ({
         id: `ac-${idx + 1}`,
         text,
         verified: false,
         evidence: null,
       })),
-      constraints,
+      constraints: safeConstraints,
       highRiskActions,
       driverModel,
       navigatorModel,
-      cadenceSteps,
+      cadenceSteps: Math.max(1, Number(cadenceSteps || DEFAULT_CADENCE_STEPS)),
       status: 'active',
       createdAt: new Date().toISOString(),
       stepsSinceLastReview: 0,
@@ -65,16 +152,63 @@ export class PeerCopilotEngine {
     };
 
     this.store.data.charters[id] = charter;
+    if (sessionId) {
+      this.store.data.chartersBySession[sessionId] = id;
+    }
     this.store.data.activeCharterId = id;
     this.store.save();
-    this.onEvent({ type: 'charter_created', charter });
+    this.onEvent({ type: 'charter_created', charter, sessionId: charter.sessionId });
     return charter;
   }
 
-  _requireCharter(charterId) {
-    const id = charterId || this.store.data.activeCharterId;
-    const charter = id ? this.store.data.charters[id] : null;
-    if (!charter) throw new Error('No active Task Charter found. Create one with charter_create first.');
+  updateCharter({ charterId = null, sessionId = null, driverModel, navigatorModel, cadenceSteps }) {
+    const charter = this._requireCharter(charterId, sessionId);
+    if (driverModel) charter.driverModel = String(driverModel);
+    if (navigatorModel) charter.navigatorModel = String(navigatorModel);
+    if (cadenceSteps !== undefined && Number(cadenceSteps) >= 1) {
+      charter.cadenceSteps = Number(cadenceSteps);
+    }
+    this.store.save();
+    this.onEvent({ type: 'charter_updated', charter, sessionId: charter.sessionId });
+    return charter;
+  }
+
+  closeCharter({ charterId = null, sessionId = null }) {
+    const charter = this._requireCharter(charterId, sessionId);
+    charter.status = 'completed';
+    for (const g of this.store.data.gates) {
+      if (g.charterId === charter.id && g.status === 'pending') {
+        g.status = 'cancelled';
+        g.decisionNote = 'Charter closed';
+        g.resolvedAt = new Date().toISOString();
+      }
+    }
+    if (charter.sessionId && this.store.data.chartersBySession[charter.sessionId] === charter.id) {
+      delete this.store.data.chartersBySession[charter.sessionId];
+    }
+    if (this.store.data.activeCharterId === charter.id) {
+      this.store.data.activeCharterId = null;
+    }
+    this.store.save();
+    this.onEvent({ type: 'charter_closed', charterId: charter.id, sessionId: charter.sessionId });
+    return charter;
+  }
+
+  _requireCharter(charterId, sessionId = null, { allowCompleted = false } = {}) {
+    let charter = charterId ? this.store.data.charters[charterId] : null;
+    if (!charter && sessionId) {
+      charter = this.getCharterForSession(sessionId);
+    }
+    if (!charter && !sessionId && this.store.data.activeCharterId) {
+      charter = this.store.data.charters[this.store.data.activeCharterId] || null;
+    }
+    if (!charter || (!allowCompleted && charter.status === 'completed')) {
+      throw new Error(
+        sessionId
+          ? `No active Task Charter for session '${sessionId}'. Create one first.`
+          : 'No active Task Charter found. Create one with charter_create first.'
+      );
+    }
     return charter;
   }
 
@@ -82,14 +216,14 @@ export class PeerCopilotEngine {
    * Domain-agnostic trajectory step tracker (works for coding, browsing, APIs, messaging, research).
    * Returns deterministic zero-token trigger verdict indicating if Navigator review is now required.
    */
-  reportStep({ charterId, tool, target = '', summary = '', status = 'ok', isExternalSideEffect = false }) {
-    const charter = this._requireCharter(charterId);
+  reportStep({ charterId, sessionId = null, tool, target = '', summary = '', status = 'ok', isExternalSideEffect = false }) {
+    const charter = this._requireCharter(charterId, sessionId);
     const step = {
       at: new Date().toISOString(),
       driver: charter.driverModel,
-      tool,
-      target,
-      summary: summary.slice(0, 400),
+      tool: String(tool || 'tool'),
+      target: String(target || ''),
+      summary: String(summary || '').slice(0, 400),
       status,
       isExternalSideEffect,
     };
@@ -124,10 +258,11 @@ export class PeerCopilotEngine {
     }
 
     this.store.save();
-    this.onEvent({ type: 'step_recorded', charterId: charter.id, step, triggers });
+    this.onEvent({ type: 'step_recorded', charterId: charter.id, sessionId: charter.sessionId, step, triggers });
 
     return {
       charterId: charter.id,
+      sessionId: charter.sessionId,
       driver: charter.driverModel,
       navigator: charter.navigatorModel,
       needsNavigatorReview: triggers.length > 0,
@@ -139,11 +274,12 @@ export class PeerCopilotEngine {
   /**
    * Pre-Action Gate for irreversible external actions (sending messages/emails, submitting forms, mutating APIs, deletes).
    */
-  requestPreActionGate({ charterId, action, target, payloadPreview, rationale }) {
-    const charter = this._requireCharter(charterId);
+  requestPreActionGate({ charterId, sessionId = null, action, target, payloadPreview, rationale }) {
+    const charter = this._requireCharter(charterId, sessionId);
     const gate = {
       id: `gate-${crypto.randomBytes(4).toString('hex')}`,
       charterId: charter.id,
+      sessionId: charter.sessionId || sessionId || null,
       driver: charter.driverModel,
       navigator: charter.navigatorModel,
       action,
@@ -157,7 +293,7 @@ export class PeerCopilotEngine {
     };
     this.store.data.gates.unshift(gate);
     this.store.save();
-    this.onEvent({ type: 'pre_action_gate_opened', gate });
+    this.onEvent({ type: 'pre_action_gate_opened', gate, sessionId: gate.sessionId });
     return {
       gate,
       charterSummary: {
@@ -171,7 +307,7 @@ export class PeerCopilotEngine {
    * Symmetrical Navigator verdict:
    * approve_continue | steer | interrupt_and_redirect | swap_roles | escalate_to_user
    */
-  submitVerdict({ charterId, gateId, decision, note = '', newPlan = null }) {
+  submitVerdict({ charterId, sessionId = null, gateId, decision, note = '', newPlan = null }) {
     const allowed = new Set([
       'approve_continue',
       'steer',
@@ -183,10 +319,18 @@ export class PeerCopilotEngine {
       throw new Error(`Invalid decision '${decision}'. Allowed: ${[...allowed].join(', ')}`);
     }
 
-    const charter = this._requireCharter(charterId);
+    // If gateId is given without charterId, look up the gate's charter automatically!
+    let resolvedCharterId = charterId;
+    if (!resolvedCharterId && gateId) {
+      const gate = this.store.data.gates.find((g) => g.id === gateId);
+      if (gate) resolvedCharterId = gate.charterId;
+    }
+
+    const charter = this._requireCharter(resolvedCharterId, sessionId);
     const record = {
       id: `vrd-${crypto.randomBytes(4).toString('hex')}`,
       charterId: charter.id,
+      sessionId: charter.sessionId || sessionId || null,
       gateId: gateId || null,
       byNavigator: charter.navigatorModel,
       againstDriver: charter.driverModel,
@@ -222,7 +366,7 @@ export class PeerCopilotEngine {
       this.store.data.verdicts = this.store.data.verdicts.slice(0, 200);
     }
     this.store.save();
-    this.onEvent({ type: 'verdict_submitted', verdict: record, charter });
+    this.onEvent({ type: 'verdict_submitted', verdict: record, charter, sessionId: charter.sessionId });
     return {
       verdict: record,
       currentDriver: charter.driverModel,
@@ -231,23 +375,23 @@ export class PeerCopilotEngine {
     };
   }
 
-  swapRolesManual(charterId, reason = 'Manual swap from dashboard') {
-    return this.submitVerdict({ charterId, decision: 'swap_roles', note: reason });
+  swapRolesManual(charterId = null, reason = 'Manual swap from Copilot panel', sessionId = null) {
+    return this.submitVerdict({ charterId, sessionId, decision: 'swap_roles', note: reason });
   }
 
-  verifyCriterion({ charterId, criterionId, verified, evidence }) {
-    const charter = this._requireCharter(charterId);
+  verifyCriterion({ charterId = null, sessionId = null, criterionId, verified, evidence }) {
+    const charter = this._requireCharter(charterId, sessionId);
     const crit = charter.acceptanceCriteria.find((c) => c.id === criterionId);
     if (!crit) throw new Error(`Criterion not found: ${criterionId}`);
     crit.verified = Boolean(verified);
     crit.evidence = evidence || null;
     this.store.save();
-    this.onEvent({ type: 'criterion_updated', charterId: charter.id, criterion: crit });
+    this.onEvent({ type: 'criterion_updated', charterId: charter.id, sessionId: charter.sessionId, criterion: crit });
     return crit;
   }
 
-  evaluatePreExitGate(charterId) {
-    const charter = this._requireCharter(charterId);
+  evaluatePreExitGate(charterId = null, sessionId = null) {
+    const charter = this._requireCharter(charterId, sessionId);
     const unverified = charter.acceptanceCriteria.filter((c) => !c.verified);
     const pendingGates = this.store.data.gates.filter((g) => g.charterId === charter.id && g.status === 'pending');
     return {
@@ -258,19 +402,21 @@ export class PeerCopilotEngine {
     };
   }
 
-  buildNavigatorDigest(charterId) {
-    const charter = this._requireCharter(charterId);
+  buildNavigatorDigest(charterId = null, sessionId = null) {
+    const charter = this._requireCharter(charterId, sessionId);
     return {
       charterId: charter.id,
+      sessionId: charter.sessionId,
       title: charter.title,
       goal: charter.goal,
       constraints: charter.constraints,
       acceptanceCriteria: charter.acceptanceCriteria,
       driverModel: charter.driverModel,
       navigatorModel: charter.navigatorModel,
-      swapCount: charter.swapCount,
+      stepsSinceLastReview: charter.stepsSinceLastReview,
       consecutiveErrors: charter.consecutiveErrors,
-      lastSteps: charter.recentSteps.slice(-10),
+      swapCount: charter.swapCount,
+      recentSteps: charter.recentSteps.slice(-10),
     };
   }
 }

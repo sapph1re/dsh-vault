@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { resolveDshInstallation } from './dsh-paths.mjs';
@@ -18,6 +19,7 @@ import { recoverWorkspaceJsonIfNeeded, backupWorkspaceJsonIfHealthy } from './wo
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = path.resolve(__dirname, '..', '..', '..');
 const PRIVACY_PATCH_PATH = path.join(REPO_ROOT, 'profiles', 'privacy-hardening.patch.yml');
+const DSH_PLUGIN_DIR = path.join(REPO_ROOT, 'packages', 'dsh-plugin');
 const AGENTS_MD_TEMPLATE = path.join(REPO_ROOT, 'profiles', 'dsh-vault-AGENTS.md');
 const RGUARD_BIN = path.join(REPO_ROOT, 'bin', 'rguard');
 const RGUARD_WATCHDOG_BIN = path.join(REPO_ROOT, 'bin', 'rguard-watchdog');
@@ -26,6 +28,33 @@ const MENUBAR_BIN = path.join(REPO_ROOT, 'bin', 'dsh-vault-menubar');
 const SIDECAR_ENTRY = path.join(REPO_ROOT, 'packages', 'sidecar', 'src', 'index.mjs');
 
 const OVERLAY_MARKER = '# ── dsh-vault enforced privacy hardening overlay ──';
+
+function linkDshPluginIntoProfile(profileDir) {
+  if (!fs.existsSync(DSH_PLUGIN_DIR)) return false;
+  const scopeDir = path.join(profileDir, 'node_modules', '@dsh-vault');
+  const linkPath = path.join(scopeDir, 'dsh-plugin');
+  fs.mkdirSync(scopeDir, { recursive: true, mode: 0o700 });
+  try {
+    const st = fs.lstatSync(linkPath);
+    if (st.isSymbolicLink() && fs.readlinkSync(linkPath) === DSH_PLUGIN_DIR) return true;
+    fs.rmSync(linkPath, { recursive: true, force: true });
+  } catch {}
+  fs.symlinkSync(DSH_PLUGIN_DIR, linkPath, 'dir');
+  return true;
+}
+
+function unlinkDshPluginFromProfile(profileDir) {
+  const linkPath = path.join(profileDir, 'node_modules', '@dsh-vault', 'dsh-plugin');
+  try { fs.rmSync(linkPath, { recursive: true, force: true }); } catch {}
+}
+
+function buildOverlayBlock({ sidecarUrl = 'http://127.0.0.1:43118', includeNativePlugin = true } = {}) {
+  const basePatch = fs.readFileSync(PRIVACY_PATCH_PATH, 'utf8');
+  const pluginEntry = includeNativePlugin
+    ? `\n# ── 4. Native DeepSeek Harness UI & Host Plugin (Per-session Copilot · Nested Tree · Wakeups · Guard)\n- insert:\n    - id: dsh-vault-plugin\n      name: '@dsh-vault/dsh-plugin'\n      config: {}\n`
+    : '';
+  return `${OVERLAY_MARKER}\n${basePatch}${pluginEntry}\n# Sidecar dashboard URL: ${sidecarUrl}\n`;
+}
 
 export function stripOverlayFromPatch(patchPath) {
   if (!fs.existsSync(patchPath)) return false;
@@ -42,14 +71,11 @@ export function stripOverlayFromPatch(patchPath) {
 }
 
 /**
- * Non-destructively appends the dsh-vault MCP + privacy overlay block to an existing
- * unencrypted `~/.dsh` profile, and returns a `restore()` callback that removes ONLY
- * our fenced overlay block on exit (preserving 100% of user settings above it, including
- * any edits made during the session!).
+ * Non-destructively appends the dsh-vault MCP + native plugin + privacy overlay block to an
+ * existing unencrypted `~/.dsh` profile, links `@dsh-vault/dsh-plugin`, and returns a `restore()`
+ * callback that cleanly removes our fenced block and symlink on exit.
  */
 export function applyReversibleOverlay(dshHome, { sidecarUrl = 'http://127.0.0.1:43118' } = {}) {
-  const basePatch = fs.readFileSync(PRIVACY_PATCH_PATH, 'utf8');
-  const overlayBlock = `${OVERLAY_MARKER}\n${basePatch}\n# Sidecar dashboard URL (open in Right Sidebar -> Browser tab): ${sidecarUrl}\n`;
   const touched = [];
 
   for (const profile of ['desktop', 'web']) {
@@ -58,20 +84,24 @@ export function applyReversibleOverlay(dshHome, { sidecarUrl = 'http://127.0.0.1
     if (!fs.existsSync(profileDir) && profile === 'web') continue;
     fs.mkdirSync(profileDir, { recursive: true, mode: 0o700 });
 
+    const linked = linkDshPluginIntoProfile(profileDir);
+    const overlayBlock = buildOverlayBlock({ sidecarUrl, includeNativePlugin: linked });
+
     const existedBefore = fs.existsSync(patchPath);
     const existing = existedBefore ? fs.readFileSync(patchPath, 'utf8') : '';
     const markerIdx = existing.indexOf(OVERLAY_MARKER);
     const prefix = (markerIdx !== -1 ? existing.slice(0, markerIdx) : existing).trimEnd();
     const updated = prefix ? `${prefix}\n\n${overlayBlock}` : overlayBlock;
     fs.writeFileSync(patchPath, updated, { mode: 0o600 });
-    touched.push({ patchPath, existedBefore });
+    touched.push({ profileDir, patchPath, existedBefore });
   }
 
   let restored = false;
   return () => {
     if (restored) return;
     restored = true;
-    for (const { patchPath, existedBefore } of touched) {
+    for (const { profileDir, patchPath, existedBefore } of touched) {
+      unlinkDshPluginFromProfile(profileDir);
       try {
         if (!existedBefore) {
           const cur = fs.existsSync(patchPath) ? fs.readFileSync(patchPath, 'utf8') : '';
@@ -87,13 +117,13 @@ export function applyReversibleOverlay(dshHome, { sidecarUrl = 'http://127.0.0.1
 }
 
 function installPrivacyProfile(dshHome, { importFromDefaultHome = false, sidecarUrl = 'http://127.0.0.1:43118' } = {}) {
-  const basePatch = fs.readFileSync(PRIVACY_PATCH_PATH, 'utf8');
-  const overlayBlock = `${OVERLAY_MARKER}\n${basePatch}\n# Sidecar dashboard URL (open in Right Sidebar -> Browser tab): ${sidecarUrl}\n`;
   const profiles = ['desktop', 'web'];
 
   for (const profile of profiles) {
     const profileDir = path.join(dshHome, 'profiles', profile);
     fs.mkdirSync(profileDir, { recursive: true, mode: 0o700 });
+    const linked = linkDshPluginIntoProfile(profileDir);
+    const overlayBlock = buildOverlayBlock({ sidecarUrl, includeNativePlugin: linked });
 
     const pkgPath = path.join(profileDir, 'package.json');
     if (!fs.existsSync(pkgPath)) {
@@ -307,12 +337,14 @@ export async function openVault({
 
   const sanitizedBaseEnv = { ...process.env };
   delete sanitizedBaseEnv.DSH_VAULT_PASSPHRASE;
+  const sidecarToken = crypto.randomBytes(24).toString('hex');
 
   if (enableSidecar) {
     sidecarProc = spawn(process.execPath, [SIDECAR_ENTRY], {
       env: {
         ...sanitizedBaseEnv,
         DSH_VAULT_SIDECAR_PORT: String(sidecarPort),
+        DSH_VAULT_SIDECAR_TOKEN: sidecarToken,
         DSH_VAULT_STATE_DIR: layout.sidecar,
         DSH_VAULT_WORKSPACE: layout.workspace,
         DSH_HOME: layout.dshHome,
@@ -356,6 +388,7 @@ export async function openVault({
     DSH_VAULT_WORKSPACE: layout.workspace,
     DSH_VAULT_STATE_DIR: layout.sidecar,
     DSH_VAULT_SIDECAR_URL: sidecarUrl,
+    DSH_VAULT_SIDECAR_TOKEN: sidecarToken,
     RGUARD_MAX_MEM_MB: String(maxMemMB),
     RGUARD_MAX_DISK_WRITE_MB: String(maxDiskWriteMB),
     RGUARD_ALLOW_DIR: allowDir,
@@ -450,6 +483,7 @@ export async function openPlain({
 
   const sanitizedBaseEnv = { ...process.env };
   delete sanitizedBaseEnv.DSH_VAULT_PASSPHRASE;
+  const sidecarToken = crypto.randomBytes(24).toString('hex');
 
   let sidecarProc = null;
   let watchdogProc = null;
@@ -484,6 +518,7 @@ export async function openPlain({
       env: {
         ...sanitizedBaseEnv,
         DSH_VAULT_SIDECAR_PORT: String(sidecarPort),
+        DSH_VAULT_SIDECAR_TOKEN: sidecarToken,
         DSH_VAULT_STATE_DIR: plainStateDir,
         DSH_VAULT_WORKSPACE: os.homedir(),
         DSH_HOME: dshHome,
@@ -508,6 +543,7 @@ export async function openPlain({
     DSH_PRODUCT_ANALYTICS_OTLP_URL: '',
     DSH_VAULT_STATE_DIR: plainStateDir,
     DSH_VAULT_SIDECAR_URL: sidecarUrl,
+    DSH_VAULT_SIDECAR_TOKEN: sidecarToken,
     RGUARD_MAX_MEM_MB: String(maxMemMB),
     RGUARD_MAX_DISK_WRITE_MB: String(maxDiskWriteMB),
     RGUARD_ALLOW_DIR: allowDir,

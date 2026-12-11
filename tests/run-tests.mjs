@@ -918,4 +918,173 @@ await test('plain mode: applyReversibleOverlay appends MCP/privacy overlay and c
   }
 });
 
+// 18. Per-session isolation + Sidecar auth & CSRF/cross-origin protection + per-charter Navigator model override
+await test('sidecar: strict per-session isolation, bearer auth, CSRF rejection, and per-charter Navigator model', async () => {
+  const tmpState = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-vault-persess-test-'));
+  const seenModels = [];
+  const mockFetch = async (_url, init) => {
+    const body = JSON.parse(init.body);
+    seenModels.push(body.model);
+    return {
+      ok: true,
+      json: async () => ({ choices: [{ message: { content: JSON.stringify({ decision: 'approve_continue', note: '' }) } }] }),
+    };
+  };
+  const token = 'test-bearer-secret-999';
+  const sidecar = createSidecarServer({
+    port: 0,
+    stateDir: tmpState,
+    authToken: token,
+    navigatorConfig: { configured: true, provider: 'venice', baseUrl: 'http://127.0.0.1:1/v1', apiKey: 'k', model: 'default-nav' },
+    navigatorFetch: mockFetch,
+  });
+  const port = await sidecar.start();
+  const base = `http://127.0.0.1:${port}`;
+
+  try {
+    // Unauthenticated /api/state must be rejected (401)
+    const rUnauth = await fetch(`${base}/api/state?sessionId=sA`);
+    assert.equal(rUnauth.status, 401);
+
+    // Cross-site request must be rejected (403)
+    const rCsrf = await fetch(`${base}/api/state?sessionId=sA`, {
+      headers: { authorization: `Bearer ${token}`, origin: 'https://evil.example.com' },
+    });
+    assert.equal(rCsrf.status, 403);
+
+    // text/plain POST must be rejected (415)
+    const rCt = await fetch(`${base}/api/copilot/charter`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'text/plain' },
+      body: '{"goal":"x"}',
+    });
+    assert.equal(rCt.status, 415);
+
+    const authHeaders = { authorization: `Bearer ${token}`, 'content-type': 'application/json' };
+
+    // Create Charter ONLY on session A with custom navigator model
+    const rCh = await fetch(`${base}/api/copilot/charter`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        sessionId: 'session-A',
+        goal: 'Goal A',
+        driverModel: 'venice/glm-5-3-flash-uncensored',
+        navigatorModel: 'venice/deepseek-v4-1-flash-1017-uncensored',
+      }),
+    });
+    assert.equal(rCh.status, 200);
+
+    // Session A sees Goal A; Session B sees null (strict isolation!)
+    const stA = await (await fetch(`${base}/api/state?sessionId=session-A`, { headers: { authorization: `Bearer ${token}` } })).json();
+    const stB = await (await fetch(`${base}/api/state?sessionId=session-B`, { headers: { authorization: `Bearer ${token}` } })).json();
+    assert.equal(stA.copilot.activeCharter?.goal, 'Goal A');
+    assert.equal(stB.copilot.activeCharter, null);
+
+    // Navigator review on session A must use session A's stripped navigatorModel (not global default-nav!)
+    const rRev = await fetch(`${base}/api/copilot/review`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ sessionId: 'session-A' }),
+    });
+    assert.equal(rRev.status, 200);
+    assert.equal(seenModels[0], 'deepseek-v4-1-flash-1017-uncensored');
+  } finally {
+    await sidecar.stop();
+    fs.rmSync(tmpState, { recursive: true, force: true });
+  }
+});
+
+// 19. Native DSH plugin end-to-end boot: loads into __DSH_BOOT__, fail-closed auth, and proxies live state & models
+await test('dsh-plugin: boots cleanly inside real dsh web host with client bundle & /dsh-vault-api/*', async () => {
+  const dsh = resolveDshInstallation();
+  if (!dsh.cliBin) return 'SKIP';
+
+  const tmpRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-plugin-e2e-')));
+  const dshHome = path.join(tmpRoot, 'dsh_home');
+  const stateDir = path.join(tmpRoot, 'sidecar');
+  const profileDir = path.join(dshHome, 'profiles', 'web');
+  const token = 'e2e-sidecar-token-777';
+  const sidecar = createSidecarServer({ port: 0, stateDir, authToken: token });
+  const sidecarPort = await sidecar.start();
+
+  try {
+    fs.mkdirSync(path.join(profileDir, 'node_modules', '@dsh-vault'), { recursive: true });
+    fs.symlinkSync(
+      path.join(REPO_ROOT, 'packages', 'dsh-plugin'),
+      path.join(profileDir, 'node_modules', '@dsh-vault', 'dsh-plugin'),
+      'dir'
+    );
+    fs.writeFileSync(path.join(profileDir, 'package.json'), JSON.stringify({
+      name: 'dsh-profile-web',
+      private: true,
+      dependencies: {},
+      dsh: { profile: { bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app'] } },
+    }, null, 2));
+    fs.writeFileSync(path.join(profileDir, 'cordis.yml'), '[]\n');
+    const basePatch = fs.readFileSync(path.join(REPO_ROOT, 'profiles', 'privacy-hardening.patch.yml'), 'utf8');
+    fs.writeFileSync(
+      path.join(profileDir, 'cordis.patch.yml'),
+      `${basePatch}\n- insert:\n    - id: dsh-vault-plugin\n      name: '@dsh-vault/dsh-plugin'\n      config: {}\n`
+    );
+
+    await new Promise((resolve, reject) => {
+      const proc = spawn(dsh.cliBin, ['--profile', 'web', '--port', '0', '--no-open'], {
+        env: {
+          ...process.env,
+          DSH_HOME: dshHome,
+          DSH_VAULT_SIDECAR_URL: `http://127.0.0.1:${sidecarPort}`,
+          DSH_VAULT_SIDECAR_TOKEN: token,
+        },
+      });
+      let out = '';
+      let err = '';
+      let done = false;
+      const timer = setTimeout(() => {
+        if (!done) {
+          proc.kill('SIGKILL');
+          reject(new Error(`dsh web timed out; err=${err}`));
+        }
+      }, 10000);
+      proc.stderr.on('data', (d) => { err += d.toString(); });
+      proc.stdout.on('data', async (d) => {
+        out += d.toString();
+        const m = /dsh web:\s+(http:\/\/127\.0\.0\.1:\d+\/\?token=[^\s]+)/.exec(out);
+        if (m && !done) {
+          done = true;
+          try {
+            const origin = new URL(m[1]).origin;
+            // Fail-closed without auth cookie
+            const rNoAuth = await fetch(`${origin}/dsh-vault-api/state?sessionId=s1`);
+            assert.equal(rNoAuth.status, 401);
+
+            // Authenticate via token redirect -> cookie
+            const rAuth = await fetch(m[1], { redirect: 'manual' });
+            const cookie = (rAuth.headers.get('set-cookie') || '').split(';')[0];
+            const html = await (await fetch(`${origin}/`, { headers: { cookie } })).text();
+            assert.ok(html.includes('@dsh-vault/dsh-plugin'), 'Expected @dsh-vault/dsh-plugin in __DSH_BOOT__ HTML');
+
+            const stRes = await fetch(`${origin}/dsh-vault-api/state?sessionId=s1`, { headers: { cookie } });
+            assert.equal(stRes.status, 200);
+            const st = await stRes.json();
+            assert.equal(st.sidecarOnline, true);
+            assert.equal(st.sessionId, 's1');
+            assert.ok(!err.includes('did not activate'), `Unexpected activation warnings: ${err}`);
+            clearTimeout(timer);
+            proc.kill('SIGTERM');
+            resolve();
+          } catch (e) {
+            clearTimeout(timer);
+            proc.kill('SIGKILL');
+            reject(e);
+          }
+        }
+      });
+    });
+  } finally {
+    await sidecar.stop();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
 console.log(`\nSummary: ${passed} passed, ${skipped} skipped.`);

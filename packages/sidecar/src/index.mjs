@@ -48,19 +48,54 @@ class RguardMetricsBuffer {
 
 function readJsonBody(req) {
   return new Promise((resolve, reject) => {
-    let raw = '';
+    const chunks = [];
+    let totalBytes = 0;
+    let settled = false;
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
     req.on('data', (chunk) => {
-      raw += chunk;
-      if (raw.length > 2 * 1024 * 1024) {
-        reject(new Error('Body too large'));
+      if (settled) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      totalBytes += buf.length;
+      if (totalBytes > 2 * 1024 * 1024) {
+        req.destroy();
+        fail(new Error('Body too large'));
+        return;
       }
+      chunks.push(buf);
     });
     req.on('end', () => {
+      if (settled) return;
+      settled = true;
+      const raw = Buffer.concat(chunks).toString('utf8');
       if (!raw.trim()) return resolve({});
       try { resolve(JSON.parse(raw)); } catch (err) { reject(err); }
     });
-    req.on('error', reject);
+    req.on('error', fail);
   });
+}
+
+function isLocalHostHeader(host) {
+  if (!host) return true;
+  return /^(127\.0\.0\.1|localhost)(:\d+)?$/i.test(String(host).trim());
+}
+
+function isCrossSiteRequest(req) {
+  const sfs = String(req.headers['sec-fetch-site'] || '').toLowerCase();
+  if (sfs === 'cross-site') return true;
+  const origin = req.headers.origin;
+  if (origin) {
+    try {
+      const u = new URL(origin);
+      if (u.hostname !== '127.0.0.1' && u.hostname !== 'localhost') return true;
+    } catch {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function createSidecarServer({
@@ -71,6 +106,7 @@ export function createSidecarServer({
   webhookUrl = process.env.DSH_VAULT_DELIVERY_WEBHOOK,
   navigatorConfig = null,
   navigatorFetch = fetch,
+  authToken = process.env.DSH_VAULT_SIDECAR_TOKEN || null,
 } = {}) {
   const effectiveStateDir = stateDir || path.join(os.tmpdir(), 'dsh-vault-sidecar-dev');
   fs.mkdirSync(effectiveStateDir, { recursive: true, mode: 0o700 });
@@ -110,10 +146,10 @@ export function createSidecarServer({
       const v = evt.verdict;
       bridge.enqueueAndDispatch({
         kind: v.decision,
-        sessionId: 'default',
+        sessionId: v.sessionId || evt.sessionId || 'default',
         priority: v.decision === 'steer' ? 'normal' : 'high',
         message: `[NAVIGATOR:${v.decision}] by ${v.byNavigator}: ${v.note}${v.newPlan ? `\nNew plan: ${v.newPlan}` : ''}`,
-        metadata: { verdictId: v.id, charterId: v.charterId, decision: v.decision },
+        metadata: { verdictId: v.id, charterId: v.charterId, decision: v.decision, newDriver: evt.charter?.driverModel || null },
       }).catch(() => {});
     }
   });
@@ -137,7 +173,44 @@ export function createSidecarServer({
   wakeups.start();
 
   const server = http.createServer(async (req, res) => {
-    const url = new URL(req.url || '/', `http://127.0.0.1:${port}`);
+    try {
+      // Anti-CSRF / DNS-rebinding protection: reject non-local Host and cross-site browser origins
+      if (!isLocalHostHeader(req.headers.host) || isCrossSiteRequest(req)) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Forbidden cross-origin or non-local request' }));
+        return;
+      }
+
+      let url;
+      try {
+        url = new URL(req.url || '/', `http://127.0.0.1:${port}`);
+      } catch {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Malformed request URL' }));
+        return;
+      }
+
+      // Require JSON content-type on mutating JSON POSTs (blocks CORS simple-request text/plain CSRF!)
+      if (req.method === 'POST' && (url.pathname.startsWith('/api/') || url.pathname === '/mcp')) {
+        const ct = String(req.headers['content-type'] || '').toLowerCase();
+        if (ct && !ct.includes('application/json')) {
+          res.writeHead(415, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Content-Type must be application/json' }));
+          return;
+        }
+      }
+
+      // Optional per-launch bearer token auth (enforced on /api/* when DSH_VAULT_SIDECAR_TOKEN is set)
+      if (authToken && url.pathname.startsWith('/api/') && url.pathname !== '/api/health' && !url.pathname.startsWith('/api/rguard/')) {
+        const authHdr = String(req.headers.authorization || '');
+        const tokenParam = url.searchParams.get('token');
+        const ok = authHdr === `Bearer ${authToken}` || tokenParam === authToken;
+        if (!ok) {
+          res.writeHead(401, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Unauthorized' }));
+          return;
+        }
+      }
 
     if (req.method === 'GET' && url.pathname === '/') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -151,14 +224,46 @@ export function createSidecarServer({
       return;
     }
 
+    const buildBadges = () => {
+      const cop = copilot.getBadgesBySession();
+      const wk = wakeups.pendingCountBySession();
+      const ns = sessions.getBadgesByDshSession();
+      const allIds = new Set([...Object.keys(cop), ...Object.keys(wk), ...Object.keys(ns)]);
+      const out = {};
+      for (const sid of allIds) {
+        out[sid] = {
+          ...(cop[sid] || { hasCharter: false, pendingGates: 0 }),
+          pendingWakeups: wk[sid] || 0,
+          nested: ns[sid] || null,
+        };
+      }
+      return out;
+    };
+
+    if (req.method === 'GET' && url.pathname === '/api/badges') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ badges: buildBadges() }));
+      return;
+    }
+
     if (req.method === 'GET' && url.pathname === '/api/state') {
+      const sessionId = url.searchParams.get('sessionId') || null;
+      const workspaceId = url.searchParams.get('workspaceId') || null;
+      const showAllWakeups = url.searchParams.get('allWakeups') === '1';
+      const allDeliveries = bridge.list();
+      const scopedDeliveries = sessionId
+        ? allDeliveries.filter((d) => d.sessionId === sessionId).slice(0, 25)
+        : allDeliveries.slice(0, 25);
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({
-        copilot: copilot.getState(),
-        sessions: sessions.getState(),
+        sessionId,
+        workspaceId,
+        copilot: copilot.getState({ sessionId }),
+        sessions: sessions.getState(null, { sessionId, workspaceId }),
         navigator: navigatorLlm.getInfo(),
-        wakeups: wakeups.list(),
-        deliveries: bridge.list().slice(0, 25),
+        wakeups: wakeups.list(null, { sessionId: showAllWakeups ? null : sessionId }),
+        allWakeupsCount: wakeups.list('pending').length,
+        deliveries: scopedDeliveries,
         rguard: rguardMetrics.getSnapshot(),
       }));
       return;
@@ -168,6 +273,45 @@ export function createSidecarServer({
       try {
         const body = await readJsonBody(req);
         const out = sessions.spawnSession(body);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(out));
+      } catch (err) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: err.message }));
+      }
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/sessions/status') {
+      try {
+        const body = await readJsonBody(req);
+        const out = sessions.updateStatus(body);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(out));
+      } catch (err) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: err.message }));
+      }
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/wakeups/schedule') {
+      try {
+        const body = await readJsonBody(req);
+        const out = wakeups.schedule(body);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(out));
+      } catch (err) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: err.message }));
+      }
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/wakeups/cancel') {
+      try {
+        const body = await readJsonBody(req);
+        const out = wakeups.cancel(body.id);
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(out));
       } catch (err) {
@@ -198,7 +342,9 @@ export function createSidecarServer({
       });
       res.write(': connected\n\n');
       sseClients.add(res);
-      req.on('close', () => sseClients.delete(res));
+      const cleanupSse = () => sseClients.delete(res);
+      res.on('close', cleanupSse);
+      res.on('error', cleanupSse);
       return;
     }
 
@@ -239,9 +385,70 @@ export function createSidecarServer({
       return;
     }
 
+    if (req.method === 'POST' && url.pathname === '/api/copilot/charter') {
+      try {
+        const body = await readJsonBody(req);
+        const out = copilot.createCharter({
+          ...body,
+          navigatorModel: body.navigatorModel || navigatorLlm.getInfo().model || 'model-b',
+        });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(out));
+      } catch (err) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: err.message }));
+      }
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/copilot/models') {
+      try {
+        const body = await readJsonBody(req);
+        let charter = null;
+        if (body.charterId || body.sessionId) {
+          charter = copilot.updateCharter(body);
+        } else if (body.navigatorModel && typeof navigatorLlm.setModel === 'function') {
+          navigatorLlm.setModel(body.navigatorModel);
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, navigator: navigatorLlm.getInfo(), charter }));
+      } catch (err) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: err.message }));
+      }
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/copilot/criterion') {
+      try {
+        const body = await readJsonBody(req);
+        const out = copilot.verifyCriterion(body);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(out));
+      } catch (err) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: err.message }));
+      }
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/copilot/close') {
+      try {
+        const body = await readJsonBody(req);
+        const out = copilot.closeCharter(body);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(out));
+      } catch (err) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: err.message }));
+      }
+      return;
+    }
+
     if (req.method === 'POST' && url.pathname === '/api/copilot/swap') {
       try {
-        const out = copilot.swapRolesManual();
+        const body = await readJsonBody(req);
+        const out = copilot.swapRolesManual(body.charterId || null, body.reason || 'Manual swap from Copilot panel', body.sessionId || null);
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(out));
       } catch (err) {
@@ -253,10 +460,12 @@ export function createSidecarServer({
 
     if (req.method === 'POST' && url.pathname === '/api/copilot/review') {
       try {
-        const digest = copilot.buildNavigatorDigest();
+        const body = await readJsonBody(req);
+        const digest = copilot.buildNavigatorDigest(body.charterId || null, body.sessionId || null);
         const llmResult = await navigatorLlm.evaluate({
-          reason: 'Manual Navigator review triggered from dashboard',
+          reason: body.reason || 'Manual Navigator review triggered from Copilot panel',
           digest,
+          model: digest.navigatorModel,
         });
         if (llmResult.skipped) {
           res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -265,12 +474,26 @@ export function createSidecarServer({
         }
         const applied = copilot.submitVerdict({
           charterId: digest.charterId,
+          sessionId: digest.sessionId,
           decision: llmResult.decision,
           note: llmResult.note,
           newPlan: llmResult.newPlan,
         });
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(applied));
+      } catch (err) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: err.message }));
+      }
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/copilot/pre-exit') {
+      try {
+        const body = await readJsonBody(req);
+        const out = copilot.evaluatePreExitGate(body.charterId || null, body.sessionId || null);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(out));
       } catch (err) {
         res.writeHead(400, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: err.message }));
@@ -311,7 +534,20 @@ export function createSidecarServer({
 
     res.writeHead(404, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ error: 'Not found' }));
+    } catch (err) {
+      if (!res.headersSent) {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: err.message || 'Internal error' }));
+      }
+    }
   });
+
+  const heartbeat = setInterval(() => {
+    for (const res of sseClients) {
+      try { res.write(': ping\n\n'); } catch { sseClients.delete(res); }
+    }
+  }, 25_000);
+  heartbeat.unref?.();
 
   return {
     server,
@@ -330,10 +566,12 @@ export function createSidecarServer({
       }),
     stop: () =>
       new Promise((resolve) => {
+        clearInterval(heartbeat);
         wakeups.stop();
         for (const res of sseClients) {
           try { res.end(); } catch {}
         }
+        sseClients.clear();
         server.close(() => resolve());
       }),
   };

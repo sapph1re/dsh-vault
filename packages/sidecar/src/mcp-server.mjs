@@ -43,10 +43,12 @@ export function createMcpHandler({ wakeups, copilot, sessions, rguardMetrics, na
     {
       name: 'charter_create',
       description:
-        'Pin an immutable Task Charter (goal, acceptance criteria, non-negotiable constraints, and high-risk action gates) shared between Driver and Navigator models.',
+        'Pin an immutable Task Charter (goal, acceptance criteria, non-negotiable constraints, and high-risk action gates) shared between Driver and Navigator models, scoped to the current session_id.',
       inputSchema: {
         type: 'object',
         properties: {
+          session_id: { type: 'string', description: 'Current DeepSeek Harness session id' },
+          workspace_id: { type: 'string' },
           title: { type: 'string' },
           goal: { type: 'string' },
           acceptance_criteria: { type: 'array', items: { type: 'string' } },
@@ -66,6 +68,7 @@ export function createMcpHandler({ wakeups, copilot, sessions, rguardMetrics, na
         type: 'object',
         properties: {
           charter_id: { type: 'string' },
+          session_id: { type: 'string' },
           tool: { type: 'string' },
           target: { type: 'string' },
           summary: { type: 'string' },
@@ -84,6 +87,7 @@ export function createMcpHandler({ wakeups, copilot, sessions, rguardMetrics, na
         type: 'object',
         properties: {
           charter_id: { type: 'string' },
+          session_id: { type: 'string' },
           action: { type: 'string' },
           target: { type: 'string' },
           payload_preview: { type: 'string' },
@@ -101,6 +105,7 @@ export function createMcpHandler({ wakeups, copilot, sessions, rguardMetrics, na
         type: 'object',
         properties: {
           charter_id: { type: 'string' },
+          session_id: { type: 'string' },
           reason: { type: 'string' },
         },
       },
@@ -113,6 +118,7 @@ export function createMcpHandler({ wakeups, copilot, sessions, rguardMetrics, na
         type: 'object',
         properties: {
           charter_id: { type: 'string' },
+          session_id: { type: 'string' },
           gate_id: { type: 'string' },
           decision: {
             type: 'string',
@@ -130,7 +136,10 @@ export function createMcpHandler({ wakeups, copilot, sessions, rguardMetrics, na
         'Check whether every Task Charter acceptance criterion has verified evidence before declaring task completion.',
       inputSchema: {
         type: 'object',
-        properties: { charter_id: { type: 'string' } },
+        properties: {
+          charter_id: { type: 'string' },
+          session_id: { type: 'string' },
+        },
       },
     },
     {
@@ -239,6 +248,8 @@ export function createMcpHandler({ wakeups, copilot, sessions, rguardMetrics, na
         return wakeups.cancel(args.id);
       case 'charter_create':
         return copilot.createCharter({
+          sessionId: args.session_id || null,
+          workspaceId: args.workspace_id || null,
           title: args.title,
           goal: args.goal,
           acceptanceCriteria: args.acceptance_criteria,
@@ -250,6 +261,7 @@ export function createMcpHandler({ wakeups, copilot, sessions, rguardMetrics, na
       case 'copilot_report_step': {
         const stepResult = copilot.reportStep({
           charterId: args.charter_id,
+          sessionId: args.session_id || null,
           tool: args.tool,
           target: args.target,
           summary: args.summary,
@@ -274,6 +286,7 @@ export function createMcpHandler({ wakeups, copilot, sessions, rguardMetrics, na
       case 'copilot_pre_action_gate': {
         const opened = copilot.requestPreActionGate({
           charterId: args.charter_id,
+          sessionId: args.session_id || null,
           action: args.action,
           target: args.target,
           payloadPreview: args.payload_preview,
@@ -298,6 +311,7 @@ export function createMcpHandler({ wakeups, copilot, sessions, rguardMetrics, na
       case 'copilot_run_navigator_review': {
         const res = await maybeRunNavigator({
           charterId: args.charter_id,
+          sessionId: args.session_id || null,
           reason: args.reason || 'Explicit Navigator review requested',
         });
         if (!res) {
@@ -308,13 +322,14 @@ export function createMcpHandler({ wakeups, copilot, sessions, rguardMetrics, na
       case 'copilot_navigator_verdict':
         return copilot.submitVerdict({
           charterId: args.charter_id,
+          sessionId: args.session_id || null,
           gateId: args.gate_id,
           decision: args.decision,
           note: args.note,
           newPlan: args.new_plan,
         });
       case 'copilot_pre_exit_gate':
-        return copilot.evaluatePreExitGate(args.charter_id);
+        return copilot.evaluatePreExitGate(args.charter_id || null, args.session_id || null);
       case 'copilot_poll_directives':
         return {
           directives: bridge.pollPending({

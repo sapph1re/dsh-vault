@@ -1,0 +1,4 @@
+- insert:
+    - id: dsh-vault-plugin
+      name: '@dsh-vault/dsh-plugin'
+      config: {}
