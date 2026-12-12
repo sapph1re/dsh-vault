@@ -1485,4 +1485,111 @@ await test('dsh-plugin v2.1: steer delivery, dsh_nested_wait live resolution, an
   }
 });
 
+// 23. Nested session lifecycle: dsh_nested_list, dsh_nested_close (descendant-only guardrail + recursive archive), and auto_close on done
+await test('dsh-plugin v2.2: dsh_nested_list, dsh_nested_close descendant guardrail & recursive archive, and auto_close', async () => {
+  const { apply } = await import(path.join(REPO_ROOT, 'packages', 'dsh-plugin', 'index.js'));
+  const tmpState = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-vault-v22-close-'));
+  const sidecar = createSidecarServer({ port: 0, stateDir: tmpState });
+  const sidecarPort = await sidecar.start();
+
+  const prevSidecar = process.env.DSH_VAULT_SIDECAR_URL;
+  const prevTok = process.env.DSH_VAULT_SIDECAR_TOKEN;
+  process.env.DSH_VAULT_SIDECAR_URL = `http://127.0.0.1:${sidecarPort}`;
+  delete process.env.DSH_VAULT_SIDECAR_TOKEN;
+
+  const tools = new Map();
+  const disposers = [];
+  const archivedInDsh = [];
+  const cancelledInDsh = [];
+  let seq = 0;
+
+  const fakeCtx = {
+    logger: { warn: () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d); },
+    inject: (deps, fn) => {
+      if (deps.includes('tools')) fn({ tools: { register: (t) => tools.set(t.name, t) } });
+    },
+    on: () => {},
+    get: (key) => {
+      if (key === 'sessionController') {
+        return {
+          commands: {
+            create: async () => ({ sessionId: `session-nest-${++seq}` }),
+            rename: async () => {},
+            selectModel: async () => {},
+            prompt: async () => {},
+          },
+        };
+      }
+      if (key === 'workspaceRegistry') {
+        return {
+          list: () => [],
+          get: () => null,
+          archiveSession: async (sid, opts) => { archivedInDsh.push({ sid, opts }); },
+        };
+      }
+      if (key === 'agents') {
+        return {
+          get: (sid) => ({ cancel: (cause) => cancelledInDsh.push({ sid, cause }) }),
+        };
+      }
+      return null;
+    },
+  };
+
+  try {
+    apply(fakeCtx);
+    assert.ok(tools.has('dsh_nested_list'));
+    assert.ok(tools.has('dsh_nested_close'));
+
+    const masterExec = { agent: { id: 'session-master-close', options: { cwd: tmpState } } };
+    const sp1 = await tools.get('dsh_nested_spawn').execute({ title: 'Researcher', goal: 'Study', run_now: false }, masterExec);
+    const child1 = JSON.parse(sp1.data).dshSessionId;
+    const spGc = await tools.get('dsh_nested_spawn').execute({ title: 'Sub-worker', goal: 'Detail', run_now: false }, { agent: { id: child1, options: { cwd: tmpState } } });
+    const grandchild1 = JSON.parse(spGc.data).dshSessionId;
+    const spAuto = await tools.get('dsh_nested_spawn').execute({ title: 'One-shot', goal: 'Quick check', run_now: false, auto_close: true }, masterExec);
+    const autoChild = JSON.parse(spAuto.data).dshSessionId;
+
+    // 1. dsh_nested_list sees all 3 active descendants
+    const list1 = await tools.get('dsh_nested_list').execute({}, masterExec);
+    assert.equal(list1.ok, true);
+    assert.equal(JSON.parse(list1.data).length, 3);
+
+    // 2. Safety guardrail: child CANNOT close its parent, and master CANNOT close itself!
+    const badParentClose = await tools.get('dsh_nested_close').execute({ session_ids: ['session-master-close'] }, { agent: { id: child1 } });
+    assert.equal(badParentClose.ok, false);
+    assert.ok(/Refused to close/i.test(badParentClose.summary));
+
+    const badSelfClose = await tools.get('dsh_nested_close').execute({ session_ids: ['session-master-close'] }, masterExec);
+    assert.equal(badSelfClose.ok, false);
+
+    // 3. Master closes child1 recursively -> closes child1 AND grandchild1, archives both in DSH!
+    const closeOut = await tools.get('dsh_nested_close').execute({ session_ids: [child1], recursive: true }, masterExec);
+    assert.equal(closeOut.ok, true);
+    const closedData = JSON.parse(closeOut.data);
+    assert.equal(closedData.closedNodes.length, 2);
+    assert.ok(archivedInDsh.some((a) => a.sid === child1 && a.opts?.stopActivity === true));
+    assert.ok(archivedInDsh.some((a) => a.sid === grandchild1 && a.opts?.stopActivity === true));
+
+    // 4. One-shot child with auto_close=true reports done -> automatically archived without self-cancelling!
+    const doneAuto = await tools.get('dsh_nested_status').execute({ status: 'done', summary: 'One-shot complete' }, { agent: { id: autoChild } });
+    assert.equal(doneAuto.ok, true);
+    assert.equal(JSON.parse(doneAuto.data).autoArchived, true);
+    assert.ok(archivedInDsh.some((a) => a.sid === autoChild));
+    assert.ok(!cancelledInDsh.some((c) => c.sid === autoChild), 'Auto-closing child must not cancel itself mid-return');
+
+    // 5. All children closed -> dsh_nested_list is now empty and badges childCount is 0!
+    const list2 = await tools.get('dsh_nested_list').execute({}, masterExec);
+    assert.equal(JSON.parse(list2.data).length, 0);
+    const badges = await (await fetch(`http://127.0.0.1:${sidecarPort}/api/badges`)).json();
+    assert.equal(badges.badges['session-master-close']?.nested?.childCount || 0, 0);
+  } finally {
+    for (const d of disposers) { try { d(); } catch {} }
+    if (prevSidecar === undefined) delete process.env.DSH_VAULT_SIDECAR_URL; else process.env.DSH_VAULT_SIDECAR_URL = prevSidecar;
+    if (prevTok === undefined) delete process.env.DSH_VAULT_SIDECAR_TOKEN; else process.env.DSH_VAULT_SIDECAR_TOKEN = prevTok;
+    await sidecar.stop();
+    fs.rmSync(tmpState, { recursive: true, force: true });
+  }
+});
+
 console.log(`\nSummary: ${passed} passed, ${skipped} skipped.`);

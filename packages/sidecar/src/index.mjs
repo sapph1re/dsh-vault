@@ -362,6 +362,27 @@ export function createSidecarServer({
       return;
     }
 
+    if (req.method === 'GET' && url.pathname === '/api/sessions/children') {
+      const parentId = url.searchParams.get('parentId') || '';
+      const includeArchived = url.searchParams.get('includeArchived') === '1';
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ children: sessions.listChildren(parentId, { includeArchived }) }));
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/sessions/close') {
+      try {
+        const body = await readJsonBody(req);
+        const out = sessions.closeSessions(body);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(out));
+      } catch (err) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: err.message }));
+      }
+      return;
+    }
+
     if (req.method === 'POST' && url.pathname === '/api/sessions/status') {
       try {
         const body = await readJsonBody(req);

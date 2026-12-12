@@ -22,8 +22,8 @@ export class NestedSessionTree {
     this.onEvent = onEvent;
   }
 
-  _buildTree(rootId = null) {
-    const all = Object.values(this.store.data.nodes);
+  _buildTree(rootId = null, { includeArchived = false } = {}) {
+    const all = Object.values(this.store.data.nodes).filter((n) => includeArchived || !n.archived);
     const byParent = new Map();
     for (const node of all) {
       const key = node.parentId || '__ROOT__';
@@ -43,7 +43,7 @@ export class NestedSessionTree {
 
     if (rootId) {
       const target = this.store.data.nodes[rootId];
-      if (!target) throw new Error(`Session not found: ${rootId}`);
+      if (!target || (!includeArchived && target.archived)) throw new Error(`Session not found: ${rootId}`);
       return [attach(target)];
     }
     return (byParent.get('__ROOT__') || []).map((n) => attach(n));
@@ -57,10 +57,11 @@ export class NestedSessionTree {
 
   getBadgesByDshSession() {
     const out = {};
-    const all = Object.values(this.store.data.nodes);
+    const all = Object.values(this.store.data.nodes).filter((n) => !n.archived);
+    const activeIds = new Set(all.map((n) => n.id));
     const childCount = new Map();
     for (const n of all) {
-      if (n.parentId) {
+      if (n.parentId && activeIds.has(n.parentId)) {
         const parentNode = this.store.data.nodes[n.parentId];
         const pKey = parentNode?.dshSessionId || n.parentId;
         childCount.set(pKey, (childCount.get(pKey) || 0) + 1);
@@ -68,7 +69,7 @@ export class NestedSessionTree {
     }
     for (const n of all) {
       const key = n.dshSessionId || n.id;
-      const parentNode = n.parentId ? this.store.data.nodes[n.parentId] : null;
+      const parentNode = n.parentId && activeIds.has(n.parentId) ? this.store.data.nodes[n.parentId] : null;
       out[key] = {
         nodeId: n.id,
         dshSessionId: n.dshSessionId || null,
@@ -83,10 +84,125 @@ export class NestedSessionTree {
         childCount: childCount.get(key) || 0,
         role: n.role,
         status: n.status,
+        autoClose: Boolean(n.autoClose),
         createdAt: n.createdAt || null,
       };
     }
     return out;
+  }
+
+  listChildren(parentSessionId, { includeArchived = false } = {}) {
+    const parentNode = this.findByDshSessionId(parentSessionId);
+    if (!parentNode) return [];
+    const all = Object.values(this.store.data.nodes).filter((n) => includeArchived || !n.archived);
+    const byParent = new Map();
+    for (const n of all) {
+      if (!n.parentId) continue;
+      if (!byParent.has(n.parentId)) byParent.set(n.parentId, []);
+      byParent.get(n.parentId).push(n);
+    }
+    const out = [];
+    const seen = new Set([parentNode.id]);
+    const walk = (pid) => {
+      const kids = (byParent.get(pid) || []).slice().sort((a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || '')));
+      for (const ch of kids) {
+        if (seen.has(ch.id)) continue;
+        seen.add(ch.id);
+        out.push({
+          id: ch.id,
+          dshSessionId: ch.dshSessionId || ch.id,
+          parentId: ch.parentId,
+          depth: ch.depth,
+          title: ch.title,
+          role: ch.role,
+          goal: ch.goal,
+          status: ch.status,
+          summary: ch.summary || null,
+          autoClose: Boolean(ch.autoClose),
+          archived: Boolean(ch.archived),
+          updatedAt: ch.updatedAt,
+        });
+        walk(ch.id);
+      }
+    };
+    walk(parentNode.id);
+    return out;
+  }
+
+  _isStrictDescendant(candidateNode, ancestorNodeId) {
+    if (!candidateNode || !ancestorNodeId || candidateNode.id === ancestorNodeId) return false;
+    let cur = candidateNode.parentId;
+    const seen = new Set([candidateNode.id]);
+    while (cur && !seen.has(cur)) {
+      if (cur === ancestorNodeId) return true;
+      seen.add(cur);
+      const next = this.store.data.nodes[cur];
+      cur = next?.parentId || null;
+    }
+    return false;
+  }
+
+  closeSessions({ sessionIds, requesterSessionId = null, recursive = true }) {
+    const rawList = Array.isArray(sessionIds) ? sessionIds : (sessionIds ? [sessionIds] : []);
+    if (rawList.length === 0) throw new Error('sessionIds is required');
+
+    let requesterNode = null;
+    if (requesterSessionId) {
+      requesterNode = this.findByDshSessionId(requesterSessionId);
+      if (!requesterNode) {
+        throw new Error(`Requester session '${requesterSessionId}' has no nested children to close.`);
+      }
+    }
+
+    const targets = [];
+    for (const rawId of rawList) {
+      const node = this.findByDshSessionId(rawId);
+      if (!node) throw new Error(`Session not found: ${rawId}`);
+      if (requesterNode && !this._isStrictDescendant(node, requesterNode.id)) {
+        throw new Error(`Refused to close '${rawId}': you may only close your own nested descendant sessions.`);
+      }
+      targets.push(node);
+    }
+
+    const toClose = new Map();
+    const collect = (node) => {
+      if (toClose.has(node.id)) return;
+      toClose.set(node.id, node);
+      if (!recursive) return;
+      for (const other of Object.values(this.store.data.nodes)) {
+        if (other.parentId === node.id && !other.archived) {
+          collect(other);
+        }
+      }
+    };
+    for (const t of targets) collect(t);
+
+    const now = new Date().toISOString();
+    const closedNodes = [];
+    const closedDshSessionIds = [];
+    for (const node of toClose.values()) {
+      node.archived = true;
+      node.archivedAt = now;
+      if (node.status === 'idle' || node.status === 'running') {
+        node.status = 'done';
+      }
+      node.updatedAt = now;
+      closedNodes.push({
+        id: node.id,
+        dshSessionId: node.dshSessionId || null,
+        title: node.title,
+        status: node.status,
+      });
+      if (node.dshSessionId) closedDshSessionIds.push(node.dshSessionId);
+    }
+
+    this.store.save();
+    this.onEvent({
+      type: 'nested_session_closed',
+      closedIds: closedNodes.map((n) => n.id),
+      dshSessionIds: closedDshSessionIds,
+    });
+    return { closedNodes, closedDshSessionIds };
   }
 
   getState(rootId = null, { workspaceId = null, sessionId = null } = {}) {
@@ -148,6 +264,7 @@ export class NestedSessionTree {
     workspaceId = null,
     dshSessionId = null,
     runNow = false,
+    autoClose = false,
   }) {
     if (!title && !goal) throw new Error('title or goal is required');
 
@@ -213,6 +330,8 @@ export class NestedSessionTree {
       workspaceId: workspaceId || parent?.workspaceId || null,
       dshSessionId: dshSessionId || null,
       status: runNow ? 'running' : 'idle',
+      autoClose: Boolean(autoClose),
+      archived: false,
       summary: null,
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),

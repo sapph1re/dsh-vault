@@ -384,11 +384,46 @@ function buildNavigatorContextMessage(verdict, modelSwitched = false, newDriver 
   });
 }
 
+async function archiveNestedDshSessions(ctx, dshSessionIds, { skipCancelFor = null } = {}) {
+  const archived = [];
+  const errors = [];
+  const reg = ctx.get('workspaceRegistry');
+  const wc = ctx.get('workspaceController');
+  const agents = ctx.get('agents');
+
+  for (const sid of dshSessionIds || []) {
+    if (!sid) continue;
+    try {
+      // Stop any live agent activity cleanly before archiving (skip cancelling the calling child itself mid-return)
+      if (sid !== skipCancelFor) {
+        const liveAgent = agents?.get?.(sid);
+        if (liveAgent && typeof liveAgent.cancel === 'function') {
+          try { liveAgent.cancel({ kind: 'archived', reason: 'Closed by parent session' }); } catch {}
+        }
+      }
+      if (reg && typeof reg.archiveSession === 'function') {
+        await reg.archiveSession(sid, { stopActivity: true });
+      } else if (wc && typeof wc.archiveSession === 'function') {
+        await wc.archiveSession({ sessionId: sid, stopActivity: true });
+      }
+      archived.push(sid);
+    } catch (err) {
+      // Ignore already-unknown/already-archived sessions gracefully
+      if (/UnknownSession|not found|already archived/i.test(err?.message || '')) {
+        archived.push(sid);
+      } else {
+        errors.push({ sessionId: sid, error: err?.message || String(err) });
+      }
+    }
+  }
+  return { archived, errors };
+}
+
 const RUNTIME_PROMPT_TEXT = [
   '## Autonomous Runtime Capabilities (DSH Vault)',
   '',
   '1. **Turn & Wakeup Model**: Ending your turn without calling a tool stops execution completely — nobody will resume you automatically. Whenever you start a background job, long build, server, or async wait that you must check later, ALWAYS call `dsh_wakeup_schedule` (`timer`, `job_pid`, or `file_change`) BEFORE ending your turn.',
-  '2. **Nested Sessions**: For independent sub-tasks that deserve clean isolated context or parallel execution, call `dsh_nested_spawn` to create a real nested child session (it appears directly under your session in the Left Sidebar and has its own context & subagents). Exchange concise messages with `dsh_nested_message`. After spawning nested children, either call `dsh_nested_wait` to wait for their results OR end your turn cleanly (children automatically steer/wake you as soon as they call `dsh_nested_status`). Do NOT pass `dsh_nested_spawn` session IDs to `wait_agent` (that is only for built-in subagents). If you are a nested child session, always report completion or blockers upward via `dsh_nested_status`.',
+  '2. **Nested Sessions**: For independent sub-tasks that deserve clean isolated context or parallel execution, call `dsh_nested_spawn` to create a real nested child session (it appears directly under your session in the Left Sidebar and has its own context & subagents). Check existing children with `dsh_nested_list` and **reuse** an active child via `dsh_nested_message` for follow-up work instead of spawning duplicates. For one-shot tasks, set `auto_close: true` on `dsh_nested_spawn`, or call `dsh_nested_close(session_ids=[...])` once you have finished using a child session so the sidebar stays tidy (transcripts remain safely archived). After spawning nested children, either call `dsh_nested_wait` to wait for their results OR end your turn cleanly (children automatically steer/wake you as soon as they call `dsh_nested_status`). Do NOT pass `dsh_nested_spawn` session IDs to `wait_agent` (that is only for built-in subagents). If you are a nested child session, always report completion or blockers upward via `dsh_nested_status`.',
   '3. **Pair Mode (`Driver ↔ Navigator`)**: Two peer models can oversee this session together. When Pair Mode is active (or requested by the user), call `dsh_pair_charter` once to set a concise goal, acceptance criteria, and constraints. Your tool steps are monitored automatically in the background by the peer Navigator — you do NOT need to report every step manually. Before irreversible external side effects (emails, messages, public posts, destructive deletes/APIs), call `dsh_pair_pre_action_gate`; before finishing a paired task, call `dsh_pair_pre_exit_gate`.',
   '4. **Resource Guard (`rguard`)**: Whole-tree RAM protection is active on this machine. For legitimately memory-heavy commands (builds, compilers, ML, large test suites), wrap them with `ram-allow <GB> --note "<reason>" -- <command>`. Use `dsh_rguard_status` to check current memory or recent OOM stops.',
 ].join('\n');
@@ -599,6 +634,7 @@ export function apply(ctx) {
     workspaceId = null,
     dshSessionId = null,
     runNow = true,
+    autoClose = false,
   }) => {
     // Preflight sidecar reachability BEFORE minting a real DSH session (avoids orphaned sessions!)
     await sidecarFetch('/api/health', { timeoutMs: 4000 });
@@ -648,6 +684,7 @@ export function apply(ctx) {
         workspaceId: resolvedWorkspaceId,
         dshSessionId: realDshSessionId,
         runNow: Boolean(runNow),
+        autoClose: Boolean(autoClose),
       },
     });
 
@@ -732,6 +769,8 @@ export function apply(ctx) {
             } else if (evt.type === 'charter_closed' && evt.sessionId) {
               activePairSessions.delete(evt.sessionId);
             } else if (evt.type === 'nested_session_spawned' && evt.session?.dshSessionId && evt.session?.parentId) {
+              syncBadgesFromSidecar();
+            } else if (evt.type === 'nested_session_closed') {
               syncBadgesFromSidecar();
             } else if (evt.type === 'nested_session_updated' && evt.session) {
               for (const waiter of nestedStatusWaiters) {
@@ -836,13 +875,14 @@ export function apply(ctx) {
 
     registerSafe(makeTool({
       name: 'dsh_nested_spawn',
-      description: 'Spawn a real nested child session directly under THIS session in the Left Sidebar, with its own isolated context, role, optional model, and independent subagent budget.',
+      description: 'Spawn a real nested child session directly under THIS session in the Left Sidebar, with its own isolated context, role, optional model, and independent subagent budget. Check dsh_nested_list first to reuse existing active children when possible; pass auto_close=true for one-shot tasks.',
       properties: {
         title: { type: 'string', description: 'Short descriptive title shown in the Left Sidebar under this session.' },
         goal: { type: 'string', description: 'Clear task objective and deliverable for the child session.' },
         role: { type: 'string', description: 'Short role label (e.g. researcher, worker, verifier, implementer).' },
         model: { type: 'string', description: 'Optional provider/model key for the child session (defaults to workspace default).' },
         run_now: { type: 'boolean', description: 'Start the child session immediately with its kickoff prompt (default true).' },
+        auto_close: { type: 'boolean', description: 'Automatically archive/close this child session once it reports status="done" (great for one-shot tasks; default false).' },
       },
       required: ['title', 'goal'],
       presentCall: (a) => ({ card: 'generic', title: 'Spawn nested session', kind: 'other', rawInput: a.title }),
@@ -857,10 +897,72 @@ export function apply(ctx) {
           model: args.model || null,
           workspace,
           runNow: args.run_now !== false,
+          autoClose: Boolean(args.auto_close),
         });
         return {
-          summary: `Nested session "${out.node.title}" spawned (${out.dshSessionId || out.node.id})${out.promptDelivery?.delivered ? ' and started' : ''}.`,
-          data: { id: out.node.id, dshSessionId: out.dshSessionId, pathName: out.node.pathName, status: out.node.status },
+          summary: `Nested session "${out.node.title}" spawned (${out.dshSessionId || out.node.id})${out.promptDelivery?.delivered ? ' and started' : ''}${out.node.autoClose ? ' [auto_close]' : ''}.`,
+          data: { id: out.node.id, dshSessionId: out.dshSessionId, pathName: out.node.pathName, status: out.node.status, autoClose: out.node.autoClose },
+        };
+      },
+    }));
+
+    registerSafe(makeTool({
+      name: 'dsh_nested_list',
+      description: 'List active (non-archived) nested child and descendant sessions under THIS session, including their IDs, roles, status, and summaries. Use this to reuse existing children via dsh_nested_message or decide which finished children to close via dsh_nested_close.',
+      properties: {
+        include_archived: { type: 'boolean', description: 'Include previously closed/archived children (default false).' },
+      },
+      required: [],
+      presentCall: () => ({ card: 'generic', title: 'List nested sessions', kind: 'read' }),
+      execute: async (args, exec) => {
+        const parentId = exec?.agent?.id || '';
+        const qs = new URLSearchParams({ parentId });
+        if (args.include_archived) qs.set('includeArchived', '1');
+        const out = await sidecarFetch(`/api/sessions/children?${qs.toString()}`, { timeoutMs: 5000 });
+        const list = out.children || [];
+        return {
+          summary: list.length === 0
+            ? 'No active nested child sessions under this session.'
+            : `${list.length} nested session(s): ${list.map((c) => `${c.title} [${c.status}] (${c.dshSessionId})`).join(', ')}`,
+          data: list,
+        };
+      },
+    }));
+
+    registerSafe(makeTool({
+      name: 'dsh_nested_close',
+      description: 'Stop and archive finished or unneeded nested child sessions so they are removed from the active Left Sidebar (transcripts remain safely archived). Safety: you may ONLY close your own nested descendant sessions.',
+      properties: {
+        session_ids: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'List of nested child session IDs to close/archive.',
+        },
+        recursive: {
+          type: 'boolean',
+          description: 'Also close/archive any nested grandchildren under the specified sessions (default true).',
+        },
+      },
+      required: ['session_ids'],
+      presentCall: (a) => ({ card: 'generic', title: 'Close nested sessions', kind: 'other', rawInput: `${Array.isArray(a.session_ids) ? a.session_ids.length : 0} session(s)` }),
+      execute: async (args, exec) => {
+        const requesterSessionId = exec?.agent?.id;
+        if (!requesterSessionId) throw new Error('dsh_nested_close requires a live calling session.');
+        const out = await sidecarFetch('/api/sessions/close', {
+          method: 'POST',
+          body: {
+            sessionIds: args.session_ids,
+            requesterSessionId,
+            recursive: args.recursive !== false,
+          },
+        });
+        const arch = await archiveNestedDshSessions(ctx, out.closedDshSessionIds || []);
+        for (const sid of out.closedDshSessionIds || []) {
+          parentByChild.delete(sid);
+        }
+        return {
+          summary: `Closed & archived ${out.closedNodes.length} nested session(s): ${out.closedNodes.map((n) => n.title).join(', ')}.`,
+          data: { closedNodes: out.closedNodes, archivedDshIds: arch.archived, errors: arch.errors },
         };
       },
     }));
@@ -923,7 +1025,22 @@ export function apply(ctx) {
             { mode: 'steer' }
           );
         }
-        return { summary: `Reported status "${args.status}" for ${sid}${parentDelivery?.delivered ? ' (parent notified)' : ''}.`, data: node };
+        let autoArchived = false;
+        if (args.status === 'done' && node?.autoClose && parentDshId) {
+          try {
+            const closeOut = await sidecarFetch('/api/sessions/close', {
+              method: 'POST',
+              body: { sessionIds: [sid], requesterSessionId: parentDshId, recursive: true },
+            });
+            await archiveNestedDshSessions(ctx, closeOut.closedDshSessionIds || [], { skipCancelFor: sid });
+            for (const closedSid of closeOut.closedDshSessionIds || []) parentByChild.delete(closedSid);
+            autoArchived = true;
+          } catch {}
+        }
+        return {
+          summary: `Reported status "${args.status}" for ${sid}${parentDelivery?.delivered ? ' (parent notified)' : ''}${autoArchived ? ' (auto-closed & archived)' : ''}.`,
+          data: { ...node, autoArchived },
+        };
       },
     }));
 
@@ -1470,6 +1587,15 @@ export function apply(ctx) {
           if (subPath === 'sessions/spawn') {
             const out = await spawnRealChildSession(body);
             sendJson(res, 200, out);
+            return;
+          }
+
+          // Close/archive nested child sessions natively inside DeepSeek Harness
+          if (subPath === 'sessions/close') {
+            const out = await sidecarFetch('/api/sessions/close', { method: 'POST', body });
+            const arch = await archiveNestedDshSessions(ctx, out.closedDshSessionIds || []);
+            for (const sid of out.closedDshSessionIds || []) parentByChild.delete(sid);
+            sendJson(res, 200, { ...out, archivedDshIds: arch.archived, archiveErrors: arch.errors });
             return;
           }
 
