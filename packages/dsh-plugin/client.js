@@ -10,6 +10,7 @@ window.__ModuleLoader__.load({
     const API_BASE = '/dsh-vault-api';
     const STYLE_EL_ID = 'dsh-vault-plugin-styles';
     const TREE_STYLE_EL_ID = 'dsh-vault-tree-styles';
+    const COLLAPSED_STORAGE_KEY = 'dshv:collapsedParents';
 
     // ── Minimal, Native, Light & Dark High-Contrast CSS ──────────────────────
     const GLOBAL_CSS = `
@@ -382,6 +383,82 @@ window.__ModuleLoader__.load({
 }
 .dshv-row-mark.warn { color: #d97706; }
 .dshv-row-mark.muted { color: var(--dsw-alias-label-tertiary, #64748b); }
+.dshv-collapse-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--dsw-alias-label-tertiary, #64748b);
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border-radius: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.12s ease, color 0.12s ease, transform 0.14s ease;
+}
+.dshv-collapse-btn:hover {
+  background: var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,0.18));
+  color: var(--dsw-alias-label-primary, inherit);
+}
+.dshv-collapse-btn svg {
+  display: block;
+  transition: transform 0.14s ease;
+}
+.dshv-collapse-btn[data-collapsed="true"] svg {
+  transform: rotate(-90deg);
+}
+.dshv-collapse-action {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary, #64748b);
+  height: 20px;
+  min-width: 20px;
+  padding: 0 4px;
+  border-radius: 5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  font-size: 10.5px;
+  font-weight: 600;
+  font-family: inherit;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+.dshv-collapse-action:hover {
+  background: var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,0.18));
+  color: var(--dsw-alias-label-primary, inherit);
+}
+.dshv-collapse-action svg {
+  display: block;
+  transition: transform 0.14s ease;
+}
+.dshv-collapse-action[data-collapsed="true"] svg {
+  transform: rotate(-90deg);
+}
+/* Avoid duplicate chevrons: only show hover quick-action chevron when DSH status dots occupy the leading slot */
+[class*="sessionRow"]:has(.dshv-collapse-btn) .dshv-collapse-action {
+  display: none;
+}
+.dshv-collapsed-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0 5px;
+  height: 16px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  background: rgba(128,128,128,0.16);
+  color: var(--dsw-alias-label-secondary, #64748b);
+  flex-shrink: 0;
+}
 .dshv-hover-meta {
   margin-top: 5px;
   padding-top: 5px;
@@ -482,6 +559,27 @@ window.__ModuleLoader__.load({
       const badgeListeners = new Set();
       const stateListeners = new Set();
       const rguardListeners = new Set();
+      const collapseListeners = new Set();
+
+      const loadCollapsed = () => {
+        try {
+          const raw = window.localStorage?.getItem(COLLAPSED_STORAGE_KEY);
+          if (!raw) return new Set();
+          const arr = JSON.parse(raw);
+          return Array.isArray(arr) ? new Set(arr.map(String)) : new Set();
+        } catch {
+          return new Set();
+        }
+      };
+      const collapsedParents = loadCollapsed();
+      const saveCollapsed = () => {
+        try {
+          window.localStorage?.setItem(COLLAPSED_STORAGE_KEY, JSON.stringify([...collapsedParents]));
+        } catch {}
+      };
+      const emitCollapse = () => {
+        for (const fn of collapseListeners) { try { fn(); } catch {} }
+      };
       let es = null;
       let reconnectTimer = null;
       let debounceTimer = null;
@@ -599,11 +697,47 @@ window.__ModuleLoader__.load({
       connectSse();
       pollTimer = setInterval(() => fetchBadges(false), 15000);
 
+      const countHiddenDescendants = (parentSid) => {
+        if (!parentSid) return 0;
+        const childrenByParent = new Map();
+        for (const [sid, info] of Object.entries(badges || {})) {
+          const p = info?.nested?.parentDshSessionId;
+          if (!p || p === sid) continue;
+          if (!childrenByParent.has(p)) childrenByParent.set(p, []);
+          childrenByParent.get(p).push(sid);
+        }
+        const seen = new Set([parentSid]);
+        const queue = [...(childrenByParent.get(parentSid) || [])];
+        let count = 0;
+        while (queue.length > 0) {
+          const cur = queue.shift();
+          if (seen.has(cur)) continue;
+          seen.add(cur);
+          count += 1;
+          for (const ch of childrenByParent.get(cur) || []) queue.push(ch);
+        }
+        return count;
+      };
+
       return {
         getBadges: () => badges,
         getRguardSummary: () => rguardSummary,
         getPreferredNavigatorModel: () => preferredNavigatorModel,
         isOnline: () => sidecarOnline,
+        isCollapsed: (sid) => Boolean(sid && collapsedParents.has(sid)),
+        toggleCollapsed(sid) {
+          if (!sid) return false;
+          if (collapsedParents.has(sid)) collapsedParents.delete(sid);
+          else collapsedParents.add(sid);
+          saveCollapsed();
+          emitCollapse();
+          return collapsedParents.has(sid);
+        },
+        countDescendants: (sid) => countHiddenDescendants(sid),
+        subscribeCollapse(fn) {
+          collapseListeners.add(fn);
+          return () => collapseListeners.delete(fn);
+        },
         refresh: () => fetchBadges(true),
         subscribeBadges(fn) {
           badgeListeners.add(fn);
@@ -626,6 +760,7 @@ window.__ModuleLoader__.load({
           badgeListeners.clear();
           stateListeners.clear();
           rguardListeners.clear();
+          collapseListeners.clear();
         },
       };
     }
@@ -1826,13 +1961,119 @@ window.__ModuleLoader__.load({
       });
     }
 
-    // ── Left Sidebar Row Trailing (minimal micro-badges; zero duplicate status dots!) ──
+    // ── Chevron SVG (down = expanded, rotated -90deg = collapsed) ───────────
+    function TreeChevronIcon({ size = 11 }) {
+      return h(
+        'svg',
+        { width: size, height: size, viewBox: '0 0 12 12', fill: 'none', 'aria-hidden': true },
+        h('path', {
+          d: 'M2.75 4.25L6 7.5L9.25 4.25',
+          stroke: 'currentColor',
+          strokeWidth: 1.5,
+          strokeLinecap: 'round',
+          strokeLinejoin: 'round',
+        })
+      );
+    }
+
+    // ── Left Sidebar Row Leading (collapsible chevron for ANY parent at any depth!) ──
+    function SessionRowLeading({ sessionId, hub }) {
+      const [, setTick] = useState(0);
+      useEffect(() => {
+        const u1 = hub.subscribeBadges(() => setTick((n) => n + 1));
+        const u2 = hub.subscribeCollapse(() => setTick((n) => n + 1));
+        return () => { u1(); u2(); };
+      }, [hub]);
+
+      const b = sessionId ? hub.getBadges()[sessionId] : null;
+      const childCount = b?.nested?.childCount || 0;
+      if (childCount <= 0) return null;
+
+      const collapsed = hub.isCollapsed(sessionId);
+      const totalDesc = hub.countDescendants(sessionId);
+      const onToggle = (e) => {
+        e.stopPropagation();
+        e.preventDefault();
+        hub.toggleCollapsed(sessionId);
+      };
+      const stopMouse = (e) => { e.stopPropagation(); };
+
+      return h(
+        'button',
+        {
+          type: 'button',
+          className: 'dshv-collapse-btn',
+          'data-dshv-collapse-toggle': sessionId,
+          'data-collapsed': String(collapsed),
+          'aria-expanded': String(!collapsed),
+          'aria-label': collapsed
+            ? `Expand ${totalDesc} nested session${totalDesc === 1 ? '' : 's'}`
+            : `Collapse ${totalDesc} nested session${totalDesc === 1 ? '' : 's'}`,
+          title: collapsed
+            ? `Expand ${totalDesc} nested session${totalDesc === 1 ? '' : 's'}`
+            : `Collapse nested sessions`,
+          onMouseDown: stopMouse,
+          onDoubleClick: stopMouse,
+          onClick: onToggle,
+        },
+        h(TreeChevronIcon, { size: 11 })
+      );
+    }
+
+    // ── Left Sidebar Hover Action (always-reachable collapse/expand even while streaming!) ──
+    function SessionRowCollapseAction({ sessionId, hub }) {
+      const [, setTick] = useState(0);
+      useEffect(() => {
+        const u1 = hub.subscribeBadges(() => setTick((n) => n + 1));
+        const u2 = hub.subscribeCollapse(() => setTick((n) => n + 1));
+        return () => { u1(); u2(); };
+      }, [hub]);
+
+      const b = sessionId ? hub.getBadges()[sessionId] : null;
+      const childCount = b?.nested?.childCount || 0;
+      if (childCount <= 0) return null;
+
+      const collapsed = hub.isCollapsed(sessionId);
+      const totalDesc = hub.countDescendants(sessionId);
+      const onToggle = (e) => {
+        e.stopPropagation();
+        e.preventDefault();
+        hub.toggleCollapsed(sessionId);
+      };
+
+      return h(
+        'button',
+        {
+          type: 'button',
+          className: 'dshv-collapse-action',
+          'data-dshv-collapse-action': sessionId,
+          'data-collapsed': String(collapsed),
+          'aria-expanded': String(!collapsed),
+          title: collapsed
+            ? `Expand ${totalDesc} nested session${totalDesc === 1 ? '' : 's'}`
+            : `Collapse ${totalDesc} nested session${totalDesc === 1 ? '' : 's'}`,
+          onMouseDown: (e) => e.stopPropagation(),
+          onClick: onToggle,
+        },
+        h(TreeChevronIcon, { size: 11 }),
+        collapsed ? h('span', null, String(totalDesc)) : null
+      );
+    }
+
+    // ── Left Sidebar Row Trailing (collapsed count pill + minimal micro-badges; zero duplicate dots!) ──
     function SessionRowTrailing({ sessionId, hub }) {
       const [, setTick] = useState(0);
-      useEffect(() => hub.subscribeBadges(() => setTick((n) => n + 1)), [hub]);
+      useEffect(() => {
+        const u1 = hub.subscribeBadges(() => setTick((n) => n + 1));
+        const u2 = hub.subscribeCollapse(() => setTick((n) => n + 1));
+        return () => { u1(); u2(); };
+      }, [hub]);
       const b = sessionId ? hub.getBadges()[sessionId] : null;
       if (!b) return null;
 
+      const hasChildren = (b.nested?.childCount || 0) > 0;
+      const collapsed = hasChildren && hub.isCollapsed(sessionId);
+      const totalDesc = collapsed ? hub.countDescendants(sessionId) : 0;
       const hasPair = Boolean(b.hasCharter);
       const hasGates = Boolean(b.pendingGates > 0);
       const hasWakes = Boolean(b.pendingWakeups > 0);
@@ -1841,11 +2082,14 @@ window.__ModuleLoader__.load({
         ? b.nested.status
         : null;
 
-      if (!alertStatus && !hasPair && !hasGates && !hasWakes) return null;
+      if (!collapsed && !alertStatus && !hasPair && !hasGates && !hasWakes) return null;
 
       return h(
         'span',
         { className: 'dshv-row-marks' },
+        collapsed
+          ? h('span', { className: 'dshv-collapsed-pill', title: `${totalDesc} nested session${totalDesc === 1 ? '' : 's'} collapsed` }, `▸ ${totalDesc}`)
+          : null,
         alertStatus
           ? h('span', { className: `dshv-dot ${alertStatus === 'failed' ? 'danger' : 'warn'}`, title: `Nested (${b.nested.role}): ${alertStatus}` })
           : null,
@@ -1855,7 +2099,7 @@ window.__ModuleLoader__.load({
       );
     }
 
-    // ── Left Sidebar Top-Down Tree Syncer (works in BOTH recent & manual sort, even for blank rows!) ──
+    // ── Left Sidebar Top-Down Tree Syncer (works in BOTH recent & manual sort, even for blank rows, with multi-level collapse!) ──
     function startSidebarTreeSync(hub) {
       let rafId = null;
       let disposed = false;
@@ -1887,6 +2131,23 @@ window.__ModuleLoader__.load({
           }
         }
 
+        // Determine which nested sessions are hidden because ANY ancestor is collapsed
+        const hiddenIds = new Set();
+        for (const sid of parentOf.keys()) {
+          let cur = parentOf.get(sid);
+          const seen = new Set([sid]);
+          while (cur && !seen.has(cur)) {
+            if (hub.isCollapsed(cur)) {
+              hiddenIds.add(sid);
+              const safeSid = String(sid).replace(/["\\]/g, '\\$&');
+              depthCssLines.push(`[data-row-key="session:${safeSid}"] { display: none !important; }`);
+              break;
+            }
+            seen.add(cur);
+            cur = parentOf.get(cur);
+          }
+        }
+
         // Sort siblings chronologically (oldest first) so Child 1 -> Grandchild -> Child 2 reads top-down
         for (const list of childrenOf.values()) {
           list.sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)) || a.sid.localeCompare(b.sid));
@@ -1903,7 +2164,7 @@ window.__ModuleLoader__.load({
           treeStyleEl.textContent = nextCss;
         }
 
-        // Group live Left-Sidebar session rows by their shared flex container and apply DFS top-down CSS `order`
+        // Group live Left-Sidebar session rows by their shared flex container and apply DFS top-down CSS `order` + collapse display
         const rows = document.querySelectorAll('[data-row-key^="session:"]');
         const containers = new Map();
         for (const rowEl of rows) {
@@ -1925,7 +2186,7 @@ window.__ModuleLoader__.load({
           }
           if (!containerEl) continue;
           if (!containers.has(containerEl)) containers.set(containerEl, []);
-          containers.get(containerEl).push({ sid, itemEl });
+          containers.get(containerEl).push({ sid, itemEl, rowEl });
         }
 
         for (const [containerEl, entries] of containers.entries()) {
@@ -1936,6 +2197,7 @@ window.__ModuleLoader__.load({
               containerEl.removeAttribute('data-dshv-tree-group');
               for (const e of entries) {
                 if (e.itemEl.style.order) e.itemEl.style.order = '';
+                if (e.itemEl !== e.rowEl && e.itemEl.style.display === 'none') e.itemEl.style.display = '';
               }
             }
             continue;
@@ -1947,7 +2209,7 @@ window.__ModuleLoader__.load({
 
           const domIndex = new Map();
           entries.forEach((e, idx) => domIndex.set(e.sid, idx));
-          const itemBySid = new Map(entries.map((e) => [e.sid, e.itemEl]));
+          const entryBySid = new Map(entries.map((e) => [e.sid, e]));
 
           // Find root ancestor present in this container
           const rootOf = (sid) => {
@@ -1987,10 +2249,18 @@ window.__ModuleLoader__.load({
           }
 
           ordered.forEach((sid, rank) => {
-            const el = itemBySid.get(sid);
+            const entry = entryBySid.get(sid);
+            if (!entry) return;
             const targetOrder = String(rank);
-            if (el && el.style.order !== targetOrder) {
-              el.style.order = targetOrder;
+            if (entry.itemEl.style.order !== targetOrder) {
+              entry.itemEl.style.order = targetOrder;
+            }
+            // If HoverCard wraps rowEl, also hide/show the wrapper cleanly so zero flex gaps appear!
+            if (entry.itemEl !== entry.rowEl) {
+              const targetDisplay = hiddenIds.has(sid) ? 'none' : '';
+              if (entry.itemEl.style.display !== targetDisplay) {
+                entry.itemEl.style.display = targetDisplay;
+              }
             }
           });
         }
@@ -2003,7 +2273,8 @@ window.__ModuleLoader__.load({
           : setTimeout(sync, 16);
       };
 
-      const unsub = hub.subscribeBadges(schedule);
+      const unsubBadges = hub.subscribeBadges(schedule);
+      const unsubCollapse = hub.subscribeCollapse(schedule);
       let observer = null;
       if (typeof MutationObserver !== 'undefined' && document.body) {
         observer = new MutationObserver(schedule);
@@ -2013,7 +2284,8 @@ window.__ModuleLoader__.load({
 
       return () => {
         disposed = true;
-        unsub();
+        unsubBadges();
+        unsubCollapse();
         if (observer) observer.disconnect();
         if (rafId !== null) {
           if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafId);
@@ -2025,6 +2297,7 @@ window.__ModuleLoader__.load({
           grp.removeAttribute('data-dshv-tree-group');
           for (const child of grp.children) {
             if (child.style?.order) child.style.order = '';
+            if (child.style?.display === 'none') child.style.display = '';
           }
         }
       };
@@ -2100,7 +2373,21 @@ window.__ModuleLoader__.load({
           inject: (sessionId) => ({ sessionId, ctx, hub }),
         }, HeroPairOption)), 'dsh-vault-plugin: hero pair');
 
-        // 3. Left Sidebar Visual Nesting & Micro-Badges
+        // 3. Left Sidebar Collapsible Disclosure Chevrons (Leading + Hover Quick Action) & Micro-Badges
+        ctx.effect(() => ctx.slots.inject('sidebar.session.row.leading', () => ctx.slots.register({
+          name: 'sidebar.session.row.leading',
+          id: 'dsh-vault-row-leading',
+          order: 5,
+          inject: () => ({ hub }),
+        }, SessionRowLeading)), 'dsh-vault-plugin: row leading');
+
+        ctx.effect(() => ctx.slots.inject('sidebar.workspaces.session.row.action', () => ctx.slots.register({
+          name: 'sidebar.workspaces.session.row.action',
+          id: 'dsh-vault-row-collapse-action',
+          order: 1,
+          inject: () => ({ hub }),
+        }, SessionRowCollapseAction)), 'dsh-vault-plugin: row collapse action');
+
         ctx.effect(() => ctx.slots.inject('sidebar.session.row.trailing', () => ctx.slots.register({
           name: 'sidebar.session.row.trailing',
           id: 'dsh-vault-row-trailing',
