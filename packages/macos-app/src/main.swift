@@ -191,6 +191,10 @@ enum AuditBadgeState {
     case idle, running, passed, failed
 }
 
+enum LockReason {
+    case user, sleep, screenLock
+}
+
 @MainActor
 final class VaultController: ObservableObject {
     let store = VaultStore()
@@ -230,8 +234,10 @@ final class VaultController: ObservableObject {
     @Published var lastStatusLine: String = "Ready · All vaults encrypted at rest"
     @Published var logLines: [String] = []
     @Published var errorBanner: String? = nil
+    @Published var infoBanner: String? = nil
 
     var activeProcess: Process? = nil
+    var expectedLockReasons: [Int32: LockReason] = [:]
     var suppressReopenOnTermination: Bool = false
     var onMenuStateChange: (() -> Void)? = nil
     var onHideWindow: (() -> Void)? = nil
@@ -394,6 +400,7 @@ final class VaultController: ObservableObject {
 
     func unlockAndLaunch() {
         errorBanner = nil
+        infoBanner = nil
         guard activeProcess == nil else { return }
         guard !selectedVault.isEmpty else {
             errorBanner = "Create or select a vault first."
@@ -445,17 +452,31 @@ final class VaultController: ObservableObject {
             pipe.fileHandleForReading.readabilityHandler = nil
             Task { @MainActor in
                 guard let self = self else { return }
-                let wasUserLock = self.isLocking
+                let expectedReason = self.expectedLockReasons.removeValue(forKey: p.processIdentifier)
+                let wasExpectedLock = (expectedReason != nil) || self.isLocking
                 self.activeProcess = nil
                 self.activeVaultName = nil
                 self.isLaunching = false
                 self.isLocking = false
                 self.onMenuStateChange?()
-                if p.terminationStatus != 0 && !wasUserLock {
+                if let reason = expectedReason {
+                    switch reason {
+                    case .sleep:
+                        self.infoBanner = "Vault auto-locked & encrypted when Mac went to sleep."
+                        self.appendLog("Vault auto-locked & detached on sleep.")
+                    case .screenLock:
+                        self.infoBanner = "Vault auto-locked & encrypted when screen locked."
+                        self.appendLog("Vault auto-locked & detached on screen lock.")
+                    case .user:
+                        self.appendLog("Vault locked & detached.")
+                    }
+                } else if p.terminationStatus != 0 && !wasExpectedLock {
                     self.errorBanner = "Vault closed with status \(p.terminationStatus). Check passphrase or log."
                     self.showLogDrawer = true
+                    self.appendLog("Vault locked & detached (exit \(p.terminationStatus)).")
+                } else {
+                    self.appendLog("Vault locked & detached (exit \(p.terminationStatus)).")
                 }
-                self.appendLog("Vault locked & detached (exit \(p.terminationStatus)).")
                 if !self.suppressReopenOnTermination {
                     self.onShowWindow?()
                 }
@@ -483,6 +504,7 @@ final class VaultController: ObservableObject {
 
     func launchStandard() {
         errorBanner = nil
+        infoBanner = nil
         guard activeProcess == nil else { return }
 
         isLaunching = true
@@ -519,7 +541,8 @@ final class VaultController: ObservableObject {
             pipe.fileHandleForReading.readabilityHandler = nil
             Task { @MainActor in
                 guard let self = self else { return }
-                let wasUserStop = self.isLocking
+                let expectedReason = self.expectedLockReasons.removeValue(forKey: p.processIdentifier)
+                let wasUserStop = (expectedReason != nil) || self.isLocking
                 self.activeProcess = nil
                 self.activeVaultName = nil
                 self.activeSessionIsEncrypted = true
@@ -557,7 +580,7 @@ final class VaultController: ObservableObject {
         }
     }
 
-    func lockActiveVault() {
+    func lockActiveVault(reason: LockReason = .user) {
         guard !isLocking else { return }
         guard let proc = activeProcess, proc.isRunning else {
             activeProcess = nil
@@ -567,6 +590,8 @@ final class VaultController: ObservableObject {
             return
         }
         let wasEncrypted = activeSessionIsEncrypted
+        let pid = proc.processIdentifier
+        expectedLockReasons[pid] = reason
         isLocking = true
         onMenuStateChange?()
         appendLog(wasEncrypted ? "Locking & unmounting active vault..." : "Stopping Standard (~/.dsh) session...")
@@ -581,6 +606,11 @@ final class VaultController: ObservableObject {
             }
             if wasEncrypted && !vaultToLock.isEmpty {
                 self.runNodeTask(args: ["\(self.repoRoot)/packages/vault/bin/dsh-vault.mjs", "lock", vaultToLock]) { _ in }
+            }
+            if reason == .sleep {
+                self.infoBanner = "Vault auto-locked & encrypted when Mac went to sleep."
+            } else if reason == .screenLock {
+                self.infoBanner = "Vault auto-locked & encrypted when screen locked."
             }
             self.activeProcess = nil
             self.activeVaultName = nil
@@ -766,6 +796,25 @@ struct VaultManagerView: View {
                 .padding(.vertical, 8)
                 .background(RoundedRectangle(cornerRadius: 9).fill(Color.orange.opacity(0.14)))
                 .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Color.orange.opacity(0.35), lineWidth: 1))
+            } else if let info = vm.infoBanner {
+                HStack(spacing: 8) {
+                    Image(systemName: "lock.shield.fill")
+                        .foregroundStyle(Color(red: 0.25, green: 0.72, blue: 0.96))
+                    Text(info)
+                        .font(.system(size: 12))
+                        .lineLimit(2)
+                    Spacer()
+                    Button { vm.infoBanner = nil } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .bold))
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(RoundedRectangle(cornerRadius: 9).fill(Color.cyan.opacity(0.12)))
+                .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Color.cyan.opacity(0.30), lineWidth: 1))
             }
 
             if vm.selectedTab == .unlock {
@@ -1505,9 +1554,10 @@ final class DshVaultAppDelegate: NSObject, NSApplicationDelegate {
     @objc func handleSleepOrLock(_ note: Notification) {
         // Only auto-lock encrypted APFS vaults on sleep/lock — never kill unencrypted standard sessions!
         guard vm.autoLockOnSleep, vm.activeVaultName != nil, vm.activeSessionIsEncrypted else { return }
+        let reason: LockReason = (note.name == NSWorkspace.willSleepNotification) ? .sleep : .screenLock
         vm.suppressReopenOnTermination = true
         vm.appendLog("System event (\(note.name.rawValue)) — auto-locking vault...")
-        vm.lockActiveVault()
+        vm.lockActiveVault(reason: reason)
     }
 
     @objc func launchStandardFromMenu() {
