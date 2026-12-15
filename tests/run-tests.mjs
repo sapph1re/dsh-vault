@@ -1592,4 +1592,137 @@ await test('dsh-plugin v2.2: dsh_nested_list, dsh_nested_close descendant guardr
   }
 });
 
+// 24. Pair Mode live model resolution & atomic swap: survives throwing provider, reads real session model, refuses desynced swap on selectModel error
+await test('dsh-plugin v2.3: reads real session model on pair/toggle, survives failing provider, and enforces atomic live swap', async () => {
+  const { apply } = await import(path.join(REPO_ROOT, 'packages', 'dsh-plugin', 'index.js'));
+  const { EventEmitter } = await import('node:events');
+  const tmpState = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-vault-v23-swap-'));
+  const sidecar = createSidecarServer({ port: 0, stateDir: tmpState });
+  const sidecarPort = await sidecar.start();
+
+  const prevSidecar = process.env.DSH_VAULT_SIDECAR_URL;
+  const prevTok = process.env.DSH_VAULT_SIDECAR_TOKEN;
+  process.env.DSH_VAULT_SIDECAR_URL = `http://127.0.0.1:${sidecarPort}`;
+  delete process.env.DSH_VAULT_SIDECAR_TOKEN;
+
+  const disposers = [];
+  let webHandler = null;
+  let currentLiveModel = { provider: 'venice', model: 'deepseek-v4-1-flash' };
+  let failSelectModel = false;
+  const selectModelCalls = [];
+
+  const fakeCtx = {
+    logger: { warn: () => {} },
+    effect: (fn) => { const d = fn(); if (typeof d === 'function') disposers.push(d); },
+    inject: (deps, fn) => {
+      if (deps.includes('webServer')) {
+        fn({
+          connection: { requestRejection: () => undefined },
+          effect: (eFn) => { const d = eFn(); if (typeof d === 'function') disposers.push(d); },
+          webServer: { register: ({ handler }) => { webHandler = handler; return () => {}; } },
+        });
+      }
+    },
+    on: () => {},
+    get: (key) => {
+      if (key === 'llm') {
+        return {
+          // First provider throws! listAvailableModels must NOT abort before Venice!
+          listProviders: () => [
+            { provider: 'broken-provider', displayName: 'Broken' },
+            { provider: 'venice', displayName: 'Venice' },
+          ],
+          listModels: async (pId) => {
+            if (pId === 'broken-provider') throw new Error('No API key');
+            return [
+              { provider: 'venice', id: 'glm-5-3-flash', name: 'GLM 5.3 Flash' },
+              { provider: 'venice', id: 'deepseek-v4-1-flash', name: 'DeepSeek V4.1 Flash' },
+              { provider: 'venice', id: 'z-ai-glm-5-3', name: 'GLM 5.3' },
+            ];
+          },
+        };
+      }
+      if (key === 'sessions') {
+        return { get: (sid) => (sid === 'session-swap-1' ? { id: sid } : undefined) };
+      }
+      if (key === 'sessionProjections') {
+        return { getProjections: () => ({ values: { modelSelection: { next: currentLiveModel, lastUsed: currentLiveModel } } }) };
+      }
+      if (key === 'sessionController') {
+        return {
+          commands: {
+            selectModel: async (req) => {
+              selectModelCalls.push(req);
+              if (failSelectModel) throw new Error('MISSING_CREDENTIAL');
+              currentLiveModel = { provider: req.provider, model: req.model };
+            },
+            prompt: async () => {},
+          },
+        };
+      }
+      return null;
+    },
+  };
+
+  const invokeRoute = (method, reqPath, body = null) => new Promise((resolve) => {
+    const req = new EventEmitter();
+    req.method = method;
+    req.url = reqPath;
+    req.headers = body ? { 'content-type': 'application/json' } : {};
+    let statusCode = 200;
+    let raw = '';
+    const res = {
+      headersSent: false,
+      writableEnded: false,
+      writeHead: (sc) => { statusCode = sc; res.headersSent = true; },
+      end: (chunk = '') => { raw += chunk; res.writableEnded = true; resolve({ statusCode, json: raw ? JSON.parse(raw) : {} }); },
+      on: () => {},
+    };
+    webHandler(req, res);
+    if (body !== null) req.emit('data', Buffer.from(JSON.stringify(body)));
+    req.emit('end');
+  });
+
+  try {
+    apply(fakeCtx);
+
+    // 1. /models survives broken-provider and lists Venice models
+    const mRes = await invokeRoute('GET', '/dsh-vault-api/models');
+    assert.equal(mRes.statusCode, 200);
+    assert.equal(mRes.json.models.length, 3);
+
+    // 2. pair/toggle reads real session model (`venice/deepseek-v4-1-flash`) from sessionProjections, NOT catalog[0] (`glm-5-3-flash`)!
+    const tRes = await invokeRoute('POST', '/dsh-vault-api/pair/toggle', {
+      sessionId: 'session-swap-1',
+      enabled: true,
+      navigatorModel: 'venice/z-ai-glm-5-3',
+    });
+    assert.equal(tRes.statusCode, 200);
+    assert.equal(tRes.json.charter.driverModel, 'venice/deepseek-v4-1-flash');
+    assert.equal(tRes.json.charter.navigatorModel, 'venice/z-ai-glm-5-3');
+
+    // 3. Atomic swap switches live model to Navigator (`venice/z-ai-glm-5-3`)!
+    const sw1 = await invokeRoute('POST', '/dsh-vault-api/copilot/swap', { sessionId: 'session-swap-1' });
+    assert.equal(sw1.statusCode, 200);
+    assert.equal(sw1.json.modelSwitched, true);
+    assert.equal(sw1.json.currentDriver, 'venice/z-ai-glm-5-3');
+    assert.equal(sw1.json.currentNavigator, 'venice/deepseek-v4-1-flash');
+    assert.equal(currentLiveModel.model, 'z-ai-glm-5-3');
+
+    // 4. If selectModel fails, swap MUST return HTTP 400 and keep Charter synchronized with live model!
+    failSelectModel = true;
+    const swFail = await invokeRoute('POST', '/dsh-vault-api/copilot/swap', { sessionId: 'session-swap-1' });
+    assert.equal(swFail.statusCode, 400);
+    assert.ok(swFail.json.error.includes('MISSING_CREDENTIAL'));
+    const stAfterFail = await invokeRoute('GET', '/dsh-vault-api/state?sessionId=session-swap-1');
+    assert.equal(stAfterFail.json.copilot.activeCharter.driverModel, 'venice/z-ai-glm-5-3', 'Charter must not desync when live selectModel fails');
+  } finally {
+    for (const d of disposers) { try { d(); } catch {} }
+    if (prevSidecar === undefined) delete process.env.DSH_VAULT_SIDECAR_URL; else process.env.DSH_VAULT_SIDECAR_URL = prevSidecar;
+    if (prevTok === undefined) delete process.env.DSH_VAULT_SIDECAR_TOKEN; else process.env.DSH_VAULT_SIDECAR_TOKEN = prevTok;
+    await sidecar.stop();
+    fs.rmSync(tmpState, { recursive: true, force: true });
+  }
+});
+
 console.log(`\nSummary: ${passed} passed, ${skipped} skipped.`);

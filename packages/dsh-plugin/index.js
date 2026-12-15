@@ -185,9 +185,14 @@ async function listAvailableModels(ctx) {
         for (const p of llm.listProviders() || []) {
           const pId = typeof p === 'string' ? p : (p.id || p.provider);
           const pName = typeof p === 'string' ? p : (p.name || p.displayName || pId);
-          const list = typeof llm.listModels === 'function' ? ((await llm.listModels(pId)) || []) : [];
-          for (const m of list) {
-            add(pId, typeof m === 'string' ? m : (m.id || m.model), pName);
+          if (!pId || typeof llm.listModels !== 'function') continue;
+          try {
+            const list = (await llm.listModels(pId)) || [];
+            for (const m of list) {
+              add(pId, typeof m === 'string' ? m : (m.id || m.model), pName);
+            }
+          } catch {
+            // Skip failing/unconfigured provider without aborting remaining providers!
           }
         }
       }
@@ -197,12 +202,64 @@ async function listAvailableModels(ctx) {
   return models;
 }
 
+/**
+ * Resolve the TRUE active provider/model of a DSH session whether it is streaming,
+ * idle in memory, cold on disk, or a brand-new blank session.
+ */
+async function getSessionCurrentModel(ctx, sessionId) {
+  const fmt = (sel) => (sel?.provider && sel?.model ? `${sel.provider}/${sel.model}` : null);
+  if (sessionId) {
+    // 1. Live mounted agent in memory
+    try {
+      const agent = ctx.get('agents')?.get?.(sessionId);
+      const cur = fmt(agent?.model?.current?.());
+      if (cur) return cur;
+    } catch {}
+
+    // 2. Live session projections in memory (works for idle open sessions!)
+    try {
+      const liveSession = ctx.get('sessions')?.get?.(sessionId);
+      if (liveSession) {
+        const proj = ctx.get('sessionProjections')?.getProjections?.(liveSession);
+        const ms = proj?.values?.modelSelection;
+        const cur = fmt(ms?.next || ms?.pending || ms?.lastUsed);
+        if (cur) return cur;
+      }
+    } catch {}
+
+    // 3. SessionController projections (works even for cold on-disk sessions!)
+    try {
+      const sc = ctx.get('sessionController');
+      if (sc && typeof sc.projections === 'function') {
+        const res = await sc.projections({ sessionId }, new AbortController().signal);
+        const ms = res?.values?.modelSelection;
+        const cur = fmt(ms?.next || ms?.pending || ms?.lastUsed);
+        if (cur) return cur;
+      }
+    } catch {}
+  }
+
+  // 4. Workspace/global default model (for brand-new blank sessions!)
+  try {
+    const adm = ctx.get('agentDefaultModel');
+    const def = typeof adm?.currentSelection === 'function' ? adm.currentSelection() : null;
+    const cur = fmt(def);
+    if (cur) return cur;
+  } catch {}
+
+  return null;
+}
+
 async function resolveProviderAndModel(ctx, rawModel) {
   if (!rawModel || rawModel === 'default') return null;
   const trimmed = String(rawModel).trim();
   const catalog = await listAvailableModels(ctx);
   const exact = catalog.find((m) => m.key === trimmed || m.model === trimmed);
   if (exact) return { provider: exact.provider, model: exact.model };
+  // Also match case-insensitively on model suffix
+  const lower = trimmed.toLowerCase();
+  const ci = catalog.find((m) => m.key.toLowerCase() === lower || m.model.toLowerCase() === lower);
+  if (ci) return { provider: ci.provider, model: ci.model };
   const slash = trimmed.indexOf('/');
   if (slash > 0) {
     return { provider: trimmed.slice(0, slash), model: trimmed.slice(slash + 1) };
@@ -211,19 +268,20 @@ async function resolveProviderAndModel(ctx, rawModel) {
 }
 
 async function selectLiveModel(ctx, sessionId, rawModel) {
-  if (!sessionId || !rawModel) return { switched: false, error: null };
+  if (!sessionId || !rawModel) return { switched: false, error: 'Missing sessionId or model' };
   const sc = ctx.get('sessionController');
   const cmds = sc?.commands || sc;
   if (!cmds || typeof cmds.selectModel !== 'function') {
-    return { switched: false, error: 'selectModel unavailable' };
+    return { switched: false, error: 'sessionController.selectModel unavailable' };
   }
   const resolved = await resolveProviderAndModel(ctx, rawModel);
-  if (!resolved) return { switched: false, error: `Unknown model: ${rawModel}` };
+  if (!resolved) return { switched: false, error: `Model not found in catalog: ${rawModel}` };
   try {
     await cmds.selectModel({ sessionId, ...resolved });
-    return { switched: true, error: null };
+    return { switched: true, error: null, resolved };
   } catch (err) {
-    return { switched: false, error: err?.message || String(err) };
+    ctx.logger?.warn?.(`[dsh-vault-plugin] selectLiveModel(${sessionId}, ${resolved.provider}/${resolved.model}) failed: ${err?.message || err}`);
+    return { switched: false, error: err?.message || String(err), resolved };
   }
 }
 
@@ -1334,7 +1392,10 @@ export function apply(ctx) {
 
   // ── 5. Same-Origin Authenticated `/dsh-vault-api/*` Routes on `ctx.webServer` ──
   ctx.inject(['webServer', 'connection'], (webCtx) => {
-    const isRejected = (req, res) => {
+    const isRejected = (req, res, peer) => {
+      // DeepSeek Harness 0.3.x+: webServer enforces `auth: 'required'` fail-closed and passes authenticated `peer`
+      if (peer !== undefined && peer !== null) return false;
+      // DeepSeek Harness 0.2.x: explicit fail-closed check via connection.requestRejection(req)
       const conn = webCtx.connection;
       if (!conn || typeof conn.requestRejection !== 'function') {
         res.statusCode = 503;
@@ -1353,8 +1414,9 @@ export function apply(ctx) {
     webCtx.effect(() => webCtx.webServer.register({
       kind: 'prefix',
       path: ROUTE_PREFIX,
-      handler: async (req, res) => {
-        if (isRejected(req, res)) return;
+      auth: 'required',
+      handler: async (req, res, peer) => {
+        if (isRejected(req, res, peer)) return;
 
         let url;
         try {
@@ -1521,14 +1583,7 @@ export function apply(ctx) {
             }
 
             const catalog = await listAvailableModels(ctx);
-            let liveDriverModel = body.driverModel || null;
-            if (!liveDriverModel) {
-              try {
-                const agent = ctx.get('agents')?.get?.(sid);
-                const cur = agent?.model?.current?.();
-                if (cur?.provider && cur?.model) liveDriverModel = `${cur.provider}/${cur.model}`;
-              } catch {}
-            }
+            const liveDriverModel = body.driverModel || (await getSessionCurrentModel(ctx, sid));
             const driverModel = liveDriverModel || catalog[0]?.key || 'default';
             const navigatorModel = body.navigatorModel
               || preferredNavigatorCache
@@ -1615,23 +1670,59 @@ export function apply(ctx) {
             return;
           }
 
-          // Live Driver <-> Navigator role swap
+          // Live Driver <-> Navigator role swap (atomic: verifies live model switch BEFORE committing swap!)
           if (subPath === 'copilot/swap') {
-            const out = await sidecarFetch('/api/copilot/swap', { method: 'POST', body });
+            const sid = body.sessionId || null;
+            let preState = null;
+            if (sid) {
+              try {
+                preState = await sidecarFetch(`/api/state?sessionId=${encodeURIComponent(sid)}`, { timeoutMs: 5000 });
+              } catch {}
+            }
+            const activeCharter = preState?.copilot?.activeCharter || null;
+            const liveActualDriver = sid ? await getSessionCurrentModel(ctx, sid) : null;
+
+            // If user manually changed the composer model before clicking Swap, sync Charter's Driver first!
+            if (sid && activeCharter && liveActualDriver && liveActualDriver !== activeCharter.driverModel && liveActualDriver !== activeCharter.navigatorModel) {
+              try {
+                await sidecarFetch('/api/copilot/models', {
+                  method: 'POST',
+                  body: { sessionId: sid, charterId: activeCharter.id, driverModel: liveActualDriver },
+                });
+                activeCharter.driverModel = liveActualDriver;
+              } catch {}
+            }
+
+            // Target model after swap is the current Navigator
+            const targetDriver = activeCharter?.navigatorModel || null;
             let modelSwitched = false;
             let modelSwitchError = null;
             let delivery = null;
-            const sid = body.sessionId || out.verdict?.sessionId;
-            if (sid && out.currentDriver) {
-              const sw = await selectLiveModel(ctx, sid, out.currentDriver);
+
+            if (sid && targetDriver) {
+              const sw = await selectLiveModel(ctx, sid, targetDriver);
               modelSwitched = sw.switched;
               modelSwitchError = sw.error;
-              if (body.notifySession !== false) {
-                const handoffText = modelSwitched
-                  ? `[DRIVER↔NAVIGATOR ROLE SWAP] You (${out.currentDriver}) are now the active Driver; ${out.currentNavigator} is now watching as Navigator. Continue cleanly.`
-                  : `[DRIVER↔NAVIGATOR ROLE SWAP] Roles updated in Charter (target Driver: ${out.currentDriver}, Navigator: ${out.currentNavigator}${modelSwitchError ? `; live model switch note: ${modelSwitchError}` : ''}).`;
-                delivery = await promptLiveSession(ctx, sid, handoffText);
+              if (!modelSwitched) {
+                sendJson(res, 400, {
+                  error: `Could not switch live session model to ${targetDriver}: ${modelSwitchError || 'unknown error'}`,
+                  modelSwitched: false,
+                  modelSwitchError,
+                });
+                return;
               }
+            }
+
+            const out = await sidecarFetch('/api/copilot/swap', { method: 'POST', body });
+            const resolvedSid = sid || out.verdict?.sessionId;
+            if (resolvedSid && out.currentDriver && !modelSwitched) {
+              const sw = await selectLiveModel(ctx, resolvedSid, out.currentDriver);
+              modelSwitched = sw.switched;
+              modelSwitchError = sw.error;
+            }
+            if (resolvedSid && out.currentDriver && body.notifySession !== false) {
+              const handoffText = `[DRIVER↔NAVIGATOR ROLE SWAP] You (${out.currentDriver}) are now the active Driver; ${out.currentNavigator} is now watching as Navigator. Continue cleanly.`;
+              delivery = await promptLiveSession(ctx, resolvedSid, handoffText);
             }
             sendJson(res, 200, { ...out, modelSwitched, modelSwitchError, delivery });
             return;
@@ -1677,6 +1768,10 @@ export function apply(ctx) {
 
             let delivery = null;
             let modelSwitched = false;
+            if (subPath === 'copilot/models' && body.sessionId && body.driverModel) {
+              const sw = await selectLiveModel(ctx, body.sessionId, body.driverModel);
+              modelSwitched = sw.switched;
+            }
             if (subPath === 'copilot/review' && out?.verdict && out.verdict.decision !== 'approve_continue' && body.sessionId) {
               const v = out.verdict;
               if (v.decision === 'swap_roles' && out.currentDriver) {

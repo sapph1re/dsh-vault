@@ -972,6 +972,16 @@ window.__ModuleLoader__.load({
       const driverDisplay = shortModel(charter?.driverModel || badge?.driverModel);
       const navDisplay = shortModel(charter?.navigatorModel || badge?.navigatorModel);
 
+      const liveSessionModel = useMemo(() => {
+        try {
+          const binding = ctx.sessions?.binding?.(sessionId);
+          const ms = binding?.session?.projections?.faceOf?.('modelSelection')?.getSnapshot?.();
+          const sel = ms?.next || ms?.pending || ms?.lastUsed;
+          if (sel?.provider && sel?.model) return `${sel.provider}/${sel.model}`;
+        } catch {}
+        return null;
+      }, [ctx, sessionId, isOpen]);
+
       const handleTogglePair = () => {
         if (!sessionId) return;
         const nextEnabled = !isPaired;
@@ -982,6 +992,7 @@ window.__ModuleLoader__.load({
             body: {
               sessionId,
               enabled: nextEnabled,
+              driverModel: liveSessionModel || undefined,
               navigatorModel: selectedNav || undefined,
               title: sessionSummary?.title || 'Pair Session',
               workspaceId: workspaceInfo.id,
@@ -989,6 +1000,18 @@ window.__ModuleLoader__.load({
             },
           }),
           nextEnabled ? 'Pair Mode enabled' : 'Pair Mode turned off'
+        );
+      };
+
+      const handleDriverSelectChange = (e) => {
+        const nextModel = e.target.value;
+        if (!isPaired || !sessionId || !nextModel) return;
+        run(
+          'drv-model',
+          () => apiJson('/copilot/models', { method: 'POST', body: { sessionId, driverModel: nextModel } }),
+          (out) => out?.modelSwitched
+            ? `Driver switched live to ${shortModel(nextModel)}`
+            : { tone: 'warn', text: `Driver set to ${shortModel(nextModel)} (live model unchanged)` }
         );
       };
 
@@ -1128,7 +1151,7 @@ window.__ModuleLoader__.load({
                             () => apiJson('/copilot/swap', { method: 'POST', body: { sessionId, reason: 'Manual swap from Pair header' } }),
                             (out) => out?.modelSwitched
                               ? `Swapped live to ${shortModel(out.currentDriver)}`
-                              : { tone: 'warn', text: `Roles swapped (${shortModel(out?.currentDriver)} ↔ ${shortModel(out?.currentNavigator)})` }
+                              : { tone: 'warn', text: out?.modelSwitchError ? `Swap failed: ${out.modelSwitchError}` : `Roles swapped (${shortModel(out?.currentDriver)} ↔ ${shortModel(out?.currentNavigator)})` }
                           ),
                         },
                         busyKey === 'swap' ? 'Swapping…' : '⇄ Swap'
@@ -1164,17 +1187,36 @@ window.__ModuleLoader__.load({
                     showModelEdit && models.length > 0
                       ? h(
                           'div',
-                          null,
-                          h('label', { className: 'dshv-label' }, 'Navigator model'),
+                          { style: { display: 'flex', flexDirection: 'column', gap: 6 } },
                           h(
-                            'select',
-                            {
-                              className: 'dshv-select',
-                              value: matchModelKey(charter?.navigatorModel || selectedNav, models) || selectedNav,
-                              disabled,
-                              onChange: handleNavSelectChange,
-                            },
-                            models.map((m) => h('option', { key: m.key, value: m.key }, m.label))
+                            'div',
+                            null,
+                            h('label', { className: 'dshv-label' }, 'Driver model (live)'),
+                            h(
+                              'select',
+                              {
+                                className: 'dshv-select',
+                                value: matchModelKey(charter?.driverModel, models) || '',
+                                disabled,
+                                onChange: handleDriverSelectChange,
+                              },
+                              models.map((m) => h('option', { key: m.key, value: m.key }, m.label))
+                            )
+                          ),
+                          h(
+                            'div',
+                            null,
+                            h('label', { className: 'dshv-label' }, 'Navigator model'),
+                            h(
+                              'select',
+                              {
+                                className: 'dshv-select',
+                                value: matchModelKey(charter?.navigatorModel || selectedNav, models) || selectedNav,
+                                disabled,
+                                onChange: handleNavSelectChange,
+                              },
+                              models.map((m) => h('option', { key: m.key, value: m.key }, m.label))
+                            )
                           )
                         )
                       : null,
