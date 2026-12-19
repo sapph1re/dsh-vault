@@ -1,5 +1,5 @@
 # Privacy-hardening & multi-session patch overlay for DeepSeek Harness (dsh)
-# Compatible with both dsh 0.2.2-rc.5 (Desktop) and dsh 0.2.3-alpha.4+
+# Compatible with dsh 0.2.2-rc.5 (Desktop) through 0.3.0-rc.4+
 #
 # Purpose:
 #   1. Disable all outbound telemetry, analytics, feedback reporting, package inventory,
@@ -35,6 +35,9 @@
   disabled: true
 
 - id: llm-deepseek-account
+  disabled: true
+
+- id: remote-config
   disabled: true
 
 # ── 2. Cross-Session Communication (Peer / Nested Sessions) ──────────────────
