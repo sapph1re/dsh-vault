@@ -1,6 +1,6 @@
 {
-  "pinnedVersion": "0.2.2-rc.5",
+  "pinnedVersion": "0.3.0-rc.4",
   "upstreamRepo": "deepseek-ai/deepseek-harness",
-  "lastAuditedAt": "2026-12-08",
-  "notes": "Matches locally installed /Applications/DeepSeek Harness.app"
+  "lastAuditedAt": "2026-12-19",
+  "notes": "Audited v0.2.3-alpha.4 through v0.3.0-rc.4 upstream; locally verified with /Applications/DeepSeek Harness.app (0.3.0-rc.2)"
 }

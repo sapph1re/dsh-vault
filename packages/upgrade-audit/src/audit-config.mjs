@@ -22,6 +22,7 @@ export const MUST_DISABLE_PATTERNS = [
   /command-feedback/i,
   /message-feedback/i,
   /llm-deepseek-account/i,
+  /remote-config/i,
 ];
 
 /**
