@@ -329,6 +329,7 @@ export function createSidecarServer({
       const sessionId = url.searchParams.get('sessionId') || null;
       const workspaceId = url.searchParams.get('workspaceId') || null;
       const showAllWakeups = url.searchParams.get('allWakeups') === '1';
+      const verdictLimit = Number(url.searchParams.get('verdictLimit') || 30);
       const allDeliveries = bridge.list();
       const scopedDeliveries = sessionId
         ? allDeliveries.filter((d) => d.sessionId === sessionId).slice(0, 25)
@@ -337,7 +338,7 @@ export function createSidecarServer({
       res.end(JSON.stringify({
         sessionId,
         workspaceId,
-        copilot: copilot.getState({ sessionId }),
+        copilot: copilot.getState({ sessionId, verdictLimit }),
         preferredNavigatorModel: copilot.getPreferredNavigatorModel(),
         sessions: sessions.getState(null, { sessionId, workspaceId }),
         navigator: navigatorLlm.getInfo(),

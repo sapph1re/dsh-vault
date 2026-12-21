@@ -354,6 +354,86 @@ window.__ModuleLoader__.load({
 .dshv-notice.warn { border-color: rgba(217,119,6,0.36); border-left-color: #d97706; background: rgba(217,119,6,0.09); }
 .dshv-notice.danger { border-color: rgba(220,38,38,0.36); border-left-color: #dc2626; background: rgba(220,38,38,0.08); }
 
+/* Read-only charter checklist & clickable timestamped verdicts */
+.dshv-crit-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  background: var(--dsw-alias-bg-layer-2, rgba(128,128,128,0.06));
+  border: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.16));
+}
+.dshv-crit-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  font-size: 11.5px;
+  line-height: 1.38;
+}
+.dshv-crit-icon {
+  flex-shrink: 0;
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--dsw-alias-label-tertiary, #64748b);
+}
+.dshv-crit-icon.done { color: #16a34a; font-weight: 700; }
+
+.dshv-verdict-item {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 6px 7px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  text-align: left;
+  background: transparent;
+  color: inherit;
+  font-family: inherit;
+  width: 100%;
+  box-sizing: border-box;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+.dshv-verdict-item.clickable {
+  cursor: pointer;
+}
+.dshv-verdict-item.clickable:hover {
+  background: var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,0.10));
+  border-color: var(--dsw-alias-border-l2, rgba(128,128,128,0.22));
+}
+.dshv-verdict-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.dshv-verdict-time {
+  font-size: 10.5px;
+  color: var(--dsw-alias-label-tertiary, #64748b);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+/* Transparent Navigator steering cards inside the Chat timeline */
+[data-dshv-nav-msg="1"] {
+  border-left: 3px solid #0284c7 !important;
+  box-shadow: inset 0 0 0 1px rgba(2,132,199,0.22);
+  border-radius: 10px;
+}
+[data-dshv-nav-msg="1"][data-dshv-nav-tone="warn"] {
+  border-left-color: #d97706 !important;
+  box-shadow: inset 0 0 0 1px rgba(217,119,6,0.26);
+}
+@keyframes dshvJumpFlash {
+  0% { box-shadow: 0 0 0 0 rgba(2,132,199,0.65); }
+  45% { box-shadow: 0 0 0 4px rgba(2,132,199,0.38); }
+  100% { box-shadow: 0 0 0 0 rgba(2,132,199,0); }
+}
+.dshv-jump-flash {
+  animation: dshvJumpFlash 1.6s ease-out;
+}
+
 /* ── Left Sidebar Native Nested Sessions Visual Tree ── */
 [data-dshv-tree-group="1"] {
   display: flex !important;
@@ -531,6 +611,130 @@ window.__ModuleLoader__.load({
       const m = Math.floor(diff / 60);
       const s = diff % 60;
       return s > 0 ? `${m}m ${s}s` : `${m}m`;
+    }
+
+    function formatLocalVerdictTime(iso) {
+      if (!iso) return { short: '', full: '' };
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return { short: '', full: '' };
+      const now = new Date();
+      const sameDay = d.getFullYear() === now.getFullYear()
+        && d.getMonth() === now.getMonth()
+        && d.getDate() === now.getDate();
+      try {
+        const short = sameDay
+          ? new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' }).format(d)
+          : new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }).format(d);
+        const full = new Intl.DateTimeFormat(undefined, {
+          year: 'numeric',
+          month: 'short',
+          day: 'numeric',
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+        }).format(d);
+        return { short, full };
+      } catch {
+        return { short: d.toLocaleTimeString(), full: d.toLocaleString() };
+      }
+    }
+
+    /**
+     * Find a Navigator steering message in the active Chat timeline by verdict ID (or note prefix),
+     * scroll it smoothly into view, and flash a subtle highlight ring.
+     */
+    function jumpToVerdictInChat(verdict) {
+      if (!verdict || typeof document === 'undefined') return false;
+      const vid = verdict.id || '';
+      let target = vid ? document.querySelector(`[data-dshv-verdict-id="${String(vid).replace(/["\\]/g, '\\$&')}"]`) : null;
+
+      if (!target) {
+        const noteNeedle = verdict.note ? String(verdict.note).trim().slice(0, 48) : '';
+        const candidates = document.querySelectorAll('main p, main div, [data-phase="active"] p, [data-phase="active"] div');
+        let best = null;
+        for (const el of candidates) {
+          if (el.closest('.dshv-popover')) continue;
+          const txt = el.textContent || '';
+          if (vid && txt.includes(vid)) {
+            if (!best || txt.length < best.textContent.length) best = el;
+          } else if (!best && noteNeedle.length >= 16 && txt.includes(noteNeedle) && /\[NAVIGATOR|\[DRIVER↔NAVIGATOR/i.test(txt)) {
+            best = el;
+          }
+        }
+        target = best;
+      }
+
+      if (!target) return false;
+      const card = target.closest('[data-dshv-nav-msg="1"]') || target;
+      try {
+        card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        card.classList.remove('dshv-jump-flash');
+        void card.offsetWidth;
+        card.classList.add('dshv-jump-flash');
+        setTimeout(() => card.classList.remove('dshv-jump-flash'), 1700);
+      } catch {}
+      return true;
+    }
+
+    /**
+     * Lightweight DOM observer that visually styles Navigator steering bubbles in the Chat timeline
+     * and attaches `data-dshv-verdict-id` anchors so verdicts in the Pair popover can jump right to them.
+     */
+    function startChatSteerHighlighter() {
+      let rafId = null;
+      let disposed = false;
+
+      const scan = () => {
+        rafId = null;
+        if (disposed || typeof document === 'undefined') return;
+        const root = document.querySelector('[data-phase="active"]') || document.body;
+        if (!root) return;
+        const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+        let node;
+        while ((node = walker.nextNode())) {
+          const val = node.nodeValue;
+          if (!val || (!val.includes('[NAVIGATOR') && !val.includes('[DRIVER↔NAVIGATOR'))) continue;
+          const el = node.parentElement;
+          if (!el || el.closest('.dshv-popover')) continue;
+          // Find the nearest compact message bubble container (avoid tagging whole scroll container)
+          let bubble = el;
+          for (let depth = 0; depth < 4 && bubble.parentElement; depth += 1) {
+            const parent = bubble.parentElement;
+            if ((parent.textContent || '').length > (bubble.textContent || '').length + 80) break;
+            bubble = parent;
+          }
+          if (bubble.getAttribute('data-dshv-nav-msg') !== '1') {
+            bubble.setAttribute('data-dshv-nav-msg', '1');
+            const isWarn = /interrupt_and_redirect|escalate_to_user/i.test(val);
+            bubble.setAttribute('data-dshv-nav-tone', isWarn ? 'warn' : 'info');
+          }
+          const vidMatch = val.match(/\b(vrd-[a-f0-9]+)\b/i);
+          if (vidMatch && !bubble.getAttribute('data-dshv-verdict-id')) {
+            bubble.setAttribute('data-dshv-verdict-id', vidMatch[1]);
+          }
+        }
+      };
+
+      const schedule = () => {
+        if (disposed || rafId !== null) return;
+        rafId = typeof requestAnimationFrame === 'function' ? requestAnimationFrame(scan) : setTimeout(scan, 32);
+      };
+
+      let observer = null;
+      if (typeof MutationObserver !== 'undefined' && document.body) {
+        observer = new MutationObserver(schedule);
+        observer.observe(document.body, { childList: true, subtree: true });
+      }
+      schedule();
+
+      return () => {
+        disposed = true;
+        if (observer) observer.disconnect();
+        if (rafId !== null) {
+          if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafId);
+          else clearTimeout(rafId);
+        }
+      };
     }
 
     function ramSeverity(totalMb, softMb, hardMb, pressure) {
@@ -875,9 +1079,12 @@ window.__ModuleLoader__.load({
       const [notice, setNotice] = useState(null);
       const [selectedNav, setSelectedNav] = useState('');
       const [showModelEdit, setShowModelEdit] = useState(false);
+      const [verdictLimit, setVerdictLimit] = useState(10);
 
       const sessionIdRef = useRef(sessionId);
       sessionIdRef.current = sessionId;
+      const verdictLimitRef = useRef(verdictLimit);
+      verdictLimitRef.current = verdictLimit;
       const reqSeqRef = useRef(0);
       const abortRef = useRef(null);
 
@@ -889,18 +1096,21 @@ window.__ModuleLoader__.load({
 
       const badge = sessionId ? hub.getBadges()[sessionId] : null;
       const isPaired = Boolean(badge?.hasCharter || state?.copilot?.activeCharter);
-      const pendingGatesCount = badge?.pendingGates || state?.copilot?.pendingGates?.length || 0;
       const sidecarOnline = hub.isOnline();
 
-      const loadPairState = useCallback(async () => {
+      const loadPairState = useCallback(async (explicitLimit = null) => {
         const targetSid = sessionIdRef.current;
         if (!targetSid) return;
+        const limit = explicitLimit ?? verdictLimitRef.current;
         const seq = ++reqSeqRef.current;
         if (abortRef.current) { try { abortRef.current.abort(); } catch {} }
         const ac = new AbortController();
         abortRef.current = ac;
         try {
-          const data = await apiJson(`/state?sessionId=${encodeURIComponent(targetSid)}`, { signal: ac.signal });
+          const data = await apiJson(
+            `/state?sessionId=${encodeURIComponent(targetSid)}&verdictLimit=${encodeURIComponent(String(limit))}`,
+            { signal: ac.signal }
+          );
           if (seq !== reqSeqRef.current || sessionIdRef.current !== targetSid) return;
           setState(data);
           const catalog = data.models || [];
@@ -922,6 +1132,7 @@ window.__ModuleLoader__.load({
         setNotice(null);
         setBusyKey(null);
         setShowModelEdit(false);
+        setVerdictLimit(10);
         return () => { if (abortRef.current) { try { abortRef.current.abort(); } catch {} } };
       }, [sessionId]);
 
@@ -965,8 +1176,8 @@ window.__ModuleLoader__.load({
 
       const charter = state?.copilot?.activeCharter || null;
       const models = state?.models || [];
-      const pendingGates = state?.copilot?.pendingGates || [];
       const verdicts = state?.copilot?.recentVerdicts || [];
+      const totalVerdicts = Number(state?.copilot?.totalVerdicts ?? verdicts.length);
       const disabled = busyKey !== null || !sidecarOnline || !sessionId;
 
       const driverDisplay = shortModel(charter?.driverModel || badge?.driverModel);
@@ -1040,8 +1251,7 @@ window.__ModuleLoader__.load({
             className: 'dshv-hdr-pill',
             'data-dshv-trigger': 'pair',
             'data-open': String(isOpen),
-            'data-active': String(isPaired && pendingGatesCount === 0),
-            'data-warn': String(pendingGatesCount > 0),
+            'data-active': String(isPaired),
             title: isPaired
               ? `Pair Mode active: ${charter?.driverModel || badge?.driverModel || '?'} ↔ ${charter?.navigatorModel || badge?.navigatorModel || '?'}`
               : 'Toggle Pair Mode (Driver ↔ Navigator)',
@@ -1049,9 +1259,7 @@ window.__ModuleLoader__.load({
           },
           h('span', { style: { fontSize: 12, lineHeight: 1 } }, '⇄'),
           h('span', { className: 'dshv-hdr-text' }, pillLabel),
-          isPaired
-            ? h('span', { className: `dshv-dot ${pendingGatesCount > 0 ? 'warn' : ''}` })
-            : null
+          isPaired ? h('span', { className: 'dshv-dot' }) : null
         ),
         isOpen
           ? h(
@@ -1232,64 +1440,14 @@ window.__ModuleLoader__.load({
                     charter?.acceptanceCriteria?.length > 0
                       ? h(
                           'div',
-                          { style: { display: 'flex', flexDirection: 'column', gap: 4 } },
+                          { className: 'dshv-crit-list', title: 'Checklist tracked automatically by Driver & Navigator' },
+                          h('div', { className: 'dshv-role-k' }, 'Charter Checklist'),
                           charter.acceptanceCriteria.map((ac) =>
                             h(
-                              'label',
-                              {
-                                key: ac.id,
-                                style: { display: 'flex', alignItems: 'flex-start', gap: 6, cursor: 'pointer', fontSize: 11.5 },
-                              },
-                              h('input', {
-                                type: 'checkbox',
-                                checked: Boolean(ac.verified),
-                                disabled,
-                                style: { marginTop: 2 },
-                                onChange: () => run('crit', () => apiJson('/copilot/criterion', {
-                                  method: 'POST',
-                                  body: { sessionId, charterId: charter.id, criterionId: ac.id, verified: !ac.verified },
-                                })),
-                              }),
-                              h('span', { style: ac.verified ? { textDecoration: 'line-through', opacity: 0.65 } : undefined }, ac.text)
-                            )
-                          )
-                        )
-                      : null,
-
-                    pendingGates.length > 0
-                      ? h(
-                          'div',
-                          { style: { display: 'flex', flexDirection: 'column', gap: 6 } },
-                          h('hr', { className: 'dshv-sep' }),
-                          h('div', { className: 'dshv-role-k', style: { color: '#d97706' } }, `Pending Gates (${pendingGates.length})`),
-                          pendingGates.map((g) =>
-                            h(
                               'div',
-                              { key: g.id, className: 'dshv-notice warn', style: { flexDirection: 'column', gap: 6 } },
-                              h('div', { style: { fontWeight: 600 } }, `${g.action} → ${g.target}`),
-                              g.payloadPreview ? h('div', { className: 'dshv-mono', style: { opacity: 0.85 } }, g.payloadPreview) : null,
-                              h(
-                                'div',
-                                { style: { display: 'flex', gap: 6 } },
-                                h('button', {
-                                  type: 'button',
-                                  className: 'dshv-btn sm primary',
-                                  disabled,
-                                  onClick: () => run(`g-ok-${g.id}`, () => apiJson('/copilot/verdict', {
-                                    method: 'POST',
-                                    body: { sessionId, charterId: charter?.id, gateId: g.id, decision: 'approve_continue', note: 'Approved' },
-                                  }), 'Gate approved'),
-                                }, 'Allow'),
-                                h('button', {
-                                  type: 'button',
-                                  className: 'dshv-btn sm danger',
-                                  disabled,
-                                  onClick: () => run(`g-no-${g.id}`, () => apiJson('/copilot/verdict', {
-                                    method: 'POST',
-                                    body: { sessionId, charterId: charter?.id, gateId: g.id, decision: 'interrupt_and_redirect', note: 'Blocked by user' },
-                                  }), 'Gate blocked'),
-                                }, 'Block')
-                              )
+                              { key: ac.id, className: 'dshv-crit-item' },
+                              h('span', { className: `dshv-crit-icon ${ac.verified ? 'done' : ''}`, 'aria-hidden': true }, ac.verified ? '✓' : '○'),
+                              h('span', { style: ac.verified ? { opacity: 0.68 } : undefined }, ac.text)
                             )
                           )
                         )
@@ -1300,19 +1458,62 @@ window.__ModuleLoader__.load({
                           'div',
                           { style: { display: 'flex', flexDirection: 'column', gap: 4 } },
                           h('hr', { className: 'dshv-sep' }),
-                          h('div', { className: 'dshv-role-k' }, 'Recent Verdicts'),
-                          verdicts.slice(0, 4).map((v) =>
-                            h(
-                              'div',
-                              { key: v.id, className: 'dshv-list-row' },
+                          h(
+                            'div',
+                            { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between' } },
+                            h('div', { className: 'dshv-role-k' }, `Recent Verdicts (${totalVerdicts})`),
+                            h('span', { className: 'dshv-muted', style: { fontSize: 10 } }, 'Click steer to jump')
+                          ),
+                          verdicts.map((v) => {
+                            const ts = formatLocalVerdictTime(v.at);
+                            const hasChatAnchor = v.decision !== 'approve_continue';
+                            return h(
+                              hasChatAnchor ? 'button' : 'div',
+                              {
+                                key: v.id,
+                                ...(hasChatAnchor ? { type: 'button' } : {}),
+                                className: `dshv-verdict-item ${hasChatAnchor ? 'clickable' : ''}`,
+                                title: hasChatAnchor
+                                  ? `${ts.full ? `${ts.full} · ` : ''}Jump to this steering message in Chat`
+                                  : ts.full || undefined,
+                                ...(hasChatAnchor
+                                  ? {
+                                      onClick: () => {
+                                        onClose();
+                                        setTimeout(() => jumpToVerdictInChat(v), 40);
+                                      },
+                                    }
+                                  : {}),
+                              },
                               h(
                                 'div',
-                                { style: { minWidth: 0, flex: 1 } },
-                                h('span', { className: `dshv-badge ${v.decision === 'approve_continue' ? 'ok' : v.decision === 'swap_roles' ? 'info' : 'warn'}` }, v.decision),
-                                v.note ? h('div', { style: { marginTop: 2, fontSize: 11 } }, v.note) : null
+                                { className: 'dshv-verdict-head' },
+                                h(
+                                  'span',
+                                  { className: `dshv-badge ${v.decision === 'approve_continue' ? 'ok' : v.decision === 'swap_roles' ? 'info' : 'warn'}` },
+                                  v.decision
+                                ),
+                                ts.short ? h('span', { className: 'dshv-verdict-time', title: ts.full }, ts.short) : null
+                              ),
+                              v.note ? h('div', { style: { fontSize: 11, lineHeight: 1.38 } }, v.note) : null
+                            );
+                          }),
+                          totalVerdicts > verdicts.length
+                            ? h(
+                                'button',
+                                {
+                                  type: 'button',
+                                  className: 'dshv-btn sm',
+                                  style: { width: '100%', marginTop: 2 },
+                                  onClick: () => {
+                                    const nextLimit = verdictLimit + 10;
+                                    setVerdictLimit(nextLimit);
+                                    loadPairState(nextLimit);
+                                  },
+                                },
+                                `Show more (+${Math.min(10, totalVerdicts - verdicts.length)})`
                               )
-                            )
-                          )
+                            : null
                         )
                       : h('div', { className: 'dshv-muted' }, `Watching steps (every ${charter?.cadenceSteps || 6} calls, loops & errors).`)
                   )
@@ -2117,14 +2318,13 @@ window.__ModuleLoader__.load({
       const collapsed = hasChildren && hub.isCollapsed(sessionId);
       const totalDesc = collapsed ? hub.countDescendants(sessionId) : 0;
       const hasPair = Boolean(b.hasCharter);
-      const hasGates = Boolean(b.pendingGates > 0);
       const hasWakes = Boolean(b.pendingWakeups > 0);
       // Only surface explicit blocked/failed child states (DSH already renders native leading running/done dots!)
       const alertStatus = b.nested?.isNestedChild && (b.nested.status === 'blocked' || b.nested.status === 'failed')
         ? b.nested.status
         : null;
 
-      if (!collapsed && !alertStatus && !hasPair && !hasGates && !hasWakes) return null;
+      if (!collapsed && !alertStatus && !hasPair && !hasWakes) return null;
 
       return h(
         'span',
@@ -2135,7 +2335,6 @@ window.__ModuleLoader__.load({
         alertStatus
           ? h('span', { className: `dshv-dot ${alertStatus === 'failed' ? 'danger' : 'warn'}`, title: `Nested (${b.nested.role}): ${alertStatus}` })
           : null,
-        hasGates ? h('span', { className: 'dshv-row-mark warn', title: `${b.pendingGates} pending Pre-Action Gate(s)` }, '!') : null,
         hasPair ? h('span', { className: 'dshv-row-mark', title: `Pair: ${b.driverModel} ↔ ${b.navigatorModel}` }, '⇄') : null,
         hasWakes ? h('span', { className: 'dshv-row-mark muted', title: `${b.pendingWakeups} pending wakeup(s)` }, '⏱') : null
       );
@@ -2398,6 +2597,7 @@ window.__ModuleLoader__.load({
         const hub = createVaultClientHub();
         ctx.effect(() => () => hub.dispose(), 'dsh-vault-plugin: event hub');
         ctx.effect(() => startSidebarTreeSync(hub), 'dsh-vault-plugin: sidebar tree sync');
+        ctx.effect(() => startChatSteerHighlighter(), 'dsh-vault-plugin: chat steer highlighter');
 
         // 1. Minimalist Header Utilities (Pair + conditional Wake + RAM Guard mini-bar)
         ctx.effect(() => ctx.slots.inject('conversation.session.header.utilities', () => ctx.slots.register({

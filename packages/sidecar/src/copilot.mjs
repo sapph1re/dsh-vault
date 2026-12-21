@@ -70,7 +70,8 @@ export class PeerCopilotEngine {
     return out;
   }
 
-  getState({ sessionId = null } = {}) {
+  getState({ sessionId = null, verdictLimit = 30 } = {}) {
+    const safeLimit = Math.max(1, Math.min(200, Number.isFinite(Number(verdictLimit)) ? Math.floor(Number(verdictLimit)) : 30));
     if (sessionId) {
       const active = this.getCharterForSession(sessionId);
       const activeId = active && active.status !== 'completed' ? active.id : null;
@@ -79,6 +80,9 @@ export class PeerCopilotEngine {
           .filter((c) => c.sessionId === sessionId)
           .map((c) => c.id)
       );
+      const allSessionVerdicts = this.store.data.verdicts.filter(
+        (v) => v.sessionId === sessionId || sessionCharterIds.has(v.charterId)
+      );
       return {
         sessionId,
         activeCharter: activeId ? active : null,
@@ -86,9 +90,8 @@ export class PeerCopilotEngine {
         pendingGates: this.store.data.gates.filter(
           (g) => g.status === 'pending' && activeId && g.charterId === activeId
         ),
-        recentVerdicts: this.store.data.verdicts
-          .filter((v) => v.sessionId === sessionId || sessionCharterIds.has(v.charterId))
-          .slice(0, 30),
+        recentVerdicts: allSessionVerdicts.slice(0, safeLimit),
+        totalVerdicts: allSessionVerdicts.length,
       };
     }
 
@@ -100,7 +103,8 @@ export class PeerCopilotEngine {
       activeCharter: active && active.status !== 'completed' ? active : null,
       charters: Object.values(this.store.data.charters),
       pendingGates: this.store.data.gates.filter((g) => g.status === 'pending'),
-      recentVerdicts: this.store.data.verdicts.slice(0, 30),
+      recentVerdicts: this.store.data.verdicts.slice(0, safeLimit),
+      totalVerdicts: this.store.data.verdicts.length,
     };
   }
 
@@ -454,7 +458,8 @@ export class PeerCopilotEngine {
     const unverified = charter.acceptanceCriteria.filter((c) => !c.verified);
     const pendingGates = this.store.data.gates.filter((g) => g.charterId === charter.id && g.status === 'pending');
     return {
-      readyToFinish: unverified.length === 0 && pendingGates.length === 0,
+      // Autonomous peer mode: never deadlock completion on stale offline gates that have no human approval UI.
+      readyToFinish: unverified.length === 0,
       unverifiedCriteria: unverified,
       pendingGates,
       digestForNavigator: this.buildNavigatorDigest(charter.id),

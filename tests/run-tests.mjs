@@ -8,6 +8,12 @@ import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 
 import { createSidecarServer } from '../packages/sidecar/src/index.mjs';
+import {
+  NavigatorLlmEvaluator,
+  extractJsonObject,
+  parseCredentialsYaml,
+  resolveNavigatorConfig,
+} from '../packages/sidecar/src/navigator-llm.mjs';
 import { runConfigAudit, parseTopLevelEntries } from '../packages/upgrade-audit/src/audit-config.mjs';
 import { resolveDshInstallation } from '../packages/vault/src/dsh-paths.mjs';
 import { snapshotLeakSurfaces, diffLeakSurfaces } from '../packages/vault/src/leak-audit.mjs';
@@ -1229,6 +1235,7 @@ await test('dsh-plugin v2: registers systemPrompt, 9 auto-bound host tools, and 
   let postExecuteHandler = null;
   const disposers = [];
   const createdSessions = [];
+  const promptCalls = [];
 
   const fakeCtx = {
     logger: { warn: () => {} },
@@ -1246,7 +1253,7 @@ await test('dsh-plugin v2: registers systemPrompt, 9 auto-bound host tools, and 
             create: async (req) => { const id = `session-child-${createdSessions.length + 1}`; createdSessions.push({ id, req }); return { sessionId: id }; },
             rename: async () => {},
             selectModel: async () => {},
-            prompt: async () => {},
+            prompt: async (req) => { promptCalls.push(req); },
           },
         };
       }
@@ -1284,7 +1291,7 @@ await test('dsh-plugin v2: registers systemPrompt, 9 auto-bound host tools, and 
       },
     };
 
-    // Agent starts Pair Charter with cadence=1, then executes a tool -> tools/post-execute injects Navigator steer!
+    // Agent starts Pair Charter with cadence=1, then executes a tool -> tools/post-execute delivers visible Chat steer (Goal-mode safe!)
     const chRes = await tools.get('dsh_pair_charter').execute({ goal: 'Test auto observer', cadence_steps: 1 }, fakeExec);
     assert.equal(chRes.ok, true);
 
@@ -1294,9 +1301,12 @@ await test('dsh-plugin v2: registers systemPrompt, 9 auto-bound host tools, and 
       { output: 'ok' },
       async () => ({ additionalContexts: [] })
     );
-    assert.equal(postOut.additionalContexts.length, 1);
-    assert.equal(postOut.additionalContexts[0].source.kind, 'dsh-vault-navigator');
-    assert.ok(postOut.additionalContexts[0].content[0].text.includes('Break out of loop now'));
+    assert.equal(postOut.additionalContexts.length, 0, 'Visible Chat steer must not duplicate hidden additionalContexts when promptLiveSession succeeds');
+    const steerPrompt = promptCalls.find((p) => p.sessionId === 'session-master-1');
+    assert.ok(steerPrompt, 'Navigator verdict must be delivered visibly to Chat via commands.prompt');
+    assert.equal(steerPrompt.mode, 'steer', 'Navigator delivery MUST use mode: steer so it reaches active Goal rounds immediately');
+    assert.ok(steerPrompt.content[0].text.includes('[NAVIGATOR · steer · vrd-'));
+    assert.ok(steerPrompt.content[0].text.includes('Break out of loop now'));
 
     // Agent spawns a nested child using exec.agent.options.cwd
     const spRes = await tools.get('dsh_nested_spawn').execute({ title: 'Worker 1', goal: 'Do work', run_now: false }, fakeExec);
@@ -1720,6 +1730,129 @@ await test('dsh-plugin v2.3: reads real session model on pair/toggle, survives f
     for (const d of disposers) { try { d(); } catch {} }
     if (prevSidecar === undefined) delete process.env.DSH_VAULT_SIDECAR_URL; else process.env.DSH_VAULT_SIDECAR_URL = prevSidecar;
     if (prevTok === undefined) delete process.env.DSH_VAULT_SIDECAR_TOKEN; else process.env.DSH_VAULT_SIDECAR_TOKEN = prevTok;
+    await sidecar.stop();
+    fs.rmSync(tmpState, { recursive: true, force: true });
+  }
+});
+
+// 25. Navigator LLM hardening (truncated JSON, reasoning-only empty content retry, response_format 400 fallback, .credentials.yaml) & verdict pagination
+await test('navigator-llm & copilot: recovers truncated JSON, retries empty reasoning output, falls back on 400, and paginates verdicts', async () => {
+  // 1. Truncated Russian JSON (exact screenshot failure mode!)
+  const truncated = '{"decision": "steer", "note": "Хорошо, что в 11:55Z были активные пробы С2-регистрации (107 success, 108-112/201-210 403) — это по чартеру. Но график снова скатывается в sleep-280 поллинг (11:49→11:54';
+  const rec1 = extractJsonObject(truncated);
+  assert.ok(rec1, 'Must recover truncated Navigator JSON');
+  assert.equal(rec1.decision, 'steer');
+  assert.ok(rec1.note.includes('sleep-280'));
+
+  // 2. Unescaped raw newlines + <think> block + trailing comma
+  const messy = '<think>Analyzing driver trajectory...</think>\n```json\n{"decision": "interrupt_and_redirect",\n"note": "Line one\nLine two",}\n```';
+  const rec2 = extractJsonObject(messy);
+  assert.equal(rec2.decision, 'interrupt_and_redirect');
+  assert.ok(rec2.note.includes('Line one') && rec2.note.includes('Line two'));
+
+  // 3. Reasoning model returns empty `content` on attempt 1 (token starvation) -> retries at 8192 tokens and succeeds!
+  let attemptCount = 0;
+  const seenMaxTokens = [];
+  const evalRetry = new NavigatorLlmEvaluator({
+    config: { configured: true, provider: 'venice', baseUrl: 'http://127.0.0.1:1/v1', apiKey: 'k', model: 'deepseek-v4-1-flash-1214' },
+    fetchImpl: async (_url, init) => {
+      attemptCount += 1;
+      const body = JSON.parse(init.body);
+      seenMaxTokens.push(body.max_tokens);
+      if (attemptCount === 1) {
+        return {
+          ok: true,
+          json: async () => ({
+            choices: [{ finish_reason: 'length', message: { content: '', reasoning_content: 'Thinking deeply about driver...' } }],
+          }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          choices: [{ finish_reason: 'stop', message: { content: '{"decision":"approve_continue","note":"On track"}' } }],
+        }),
+      };
+    },
+  });
+  const resRetry = await evalRetry.evaluate({ reason: 'Manual review', digest: { goal: 'Ship' } });
+  assert.equal(attemptCount, 2);
+  assert.equal(seenMaxTokens[0], 4096);
+  assert.equal(seenMaxTokens[1], 8192);
+  assert.equal(resRetry.decision, 'approve_continue');
+
+  // 4. Provider rejects response_format with HTTP 400 -> retries cleanly without response_format
+  let rfAttempts = 0;
+  const evalRf = new NavigatorLlmEvaluator({
+    config: { configured: true, provider: 'custom', baseUrl: 'http://127.0.0.1:1/v1', apiKey: 'k', model: 'local-llm' },
+    fetchImpl: async (_url, init) => {
+      rfAttempts += 1;
+      const body = JSON.parse(init.body);
+      if (body.response_format) {
+        return { ok: false, status: 400, text: async () => 'response_format json_object unsupported' };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          choices: [{ finish_reason: 'stop', message: { content: '{"decision":"steer","note":"Check logs"}' } }],
+        }),
+      };
+    },
+  });
+  const resRf = await evalRf.evaluate({ reason: 'Check', digest: { goal: 'Verify' } });
+  assert.equal(rfAttempts, 2);
+  assert.equal(resRf.decision, 'steer');
+
+  // 5. .credentials.yaml resolution
+  const tmpDsh = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-creds-yaml-'));
+  try {
+    fs.writeFileSync(path.join(tmpDsh, '.credentials.yaml'), 'VENICE_API_KEY: "venice-from-yaml-123"\n');
+    assert.equal(parseCredentialsYaml(path.join(tmpDsh, '.credentials.yaml')).VENICE_API_KEY, 'venice-from-yaml-123');
+    const prevKey = process.env.VENICE_API_KEY;
+    const prevNav = process.env.NAVIGATOR_BASE_URL;
+    delete process.env.VENICE_API_KEY;
+    delete process.env.NAVIGATOR_BASE_URL;
+    try {
+      const cfg = resolveNavigatorConfig({ dshHome: tmpDsh });
+      assert.equal(cfg.configured, true);
+      assert.equal(cfg.provider, 'venice');
+      assert.equal(cfg.apiKey, 'venice-from-yaml-123');
+    } finally {
+      if (prevKey !== undefined) process.env.VENICE_API_KEY = prevKey;
+      if (prevNav !== undefined) process.env.NAVIGATOR_BASE_URL = prevNav;
+    }
+  } finally {
+    fs.rmSync(tmpDsh, { recursive: true, force: true });
+  }
+
+  // 6. Sidecar verdictLimit pagination + totalVerdicts
+  const tmpState = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-verdict-page-'));
+  const sidecar = createSidecarServer({ port: 0, stateDir: tmpState });
+  const port = await sidecar.start();
+  const base = `http://127.0.0.1:${port}`;
+  const jsonHdr = { 'content-type': 'application/json' };
+  try {
+    await fetch(`${base}/api/copilot/charter`, {
+      method: 'POST',
+      headers: jsonHdr,
+      body: JSON.stringify({ sessionId: 's-page', goal: 'Test pagination' }),
+    });
+    for (let i = 1; i <= 15; i++) {
+      await fetch(`${base}/api/copilot/verdict`, {
+        method: 'POST',
+        headers: jsonHdr,
+        body: JSON.stringify({ sessionId: 's-page', decision: 'steer', note: `Verdict #${i}` }),
+      });
+    }
+    const p1 = await (await fetch(`${base}/api/state?sessionId=s-page&verdictLimit=10`)).json();
+    assert.equal(p1.copilot.totalVerdicts, 15);
+    assert.equal(p1.copilot.recentVerdicts.length, 10);
+    assert.equal(p1.copilot.recentVerdicts[0].note, 'Verdict #15');
+
+    const p2 = await (await fetch(`${base}/api/state?sessionId=s-page&verdictLimit=20`)).json();
+    assert.equal(p2.copilot.totalVerdicts, 15);
+    assert.equal(p2.copilot.recentVerdicts.length, 15);
+  } finally {
     await sidecar.stop();
     fs.rmSync(tmpState, { recursive: true, force: true });
   }

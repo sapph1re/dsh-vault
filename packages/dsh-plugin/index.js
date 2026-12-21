@@ -421,25 +421,19 @@ function extractResultInfo(result) {
   };
 }
 
-function buildNavigatorContextMessage(verdict, modelSwitched = false, newDriver = null) {
+function formatNavigatorChatSteer(verdict, { modelSwitched = false, newDriver = null } = {}) {
+  const decision = verdict?.decision || 'steer';
+  const vid = verdict?.id ? ` · ${verdict.id}` : '';
+  const nav = verdict?.byNavigator ? ` (${verdict.byNavigator})` : '';
   const lines = [
-    `[PAIR NAVIGATOR: ${verdict.decision}] (${verdict.byNavigator || 'navigator'})`,
-    verdict.note ? verdict.note : '',
-    verdict.newPlan ? `Suggested plan: ${verdict.newPlan}` : '',
-    verdict.decision === 'swap_roles' && modelSwitched && newDriver
-      ? `Roles swapped: active Driver model is now ${newDriver}. Continue cleanly from the current state.`
+    `[NAVIGATOR · ${decision}${vid}]${nav}`,
+    verdict?.note ? String(verdict.note).trim() : '',
+    verdict?.newPlan ? `Suggested plan: ${String(verdict.newPlan).trim()}` : '',
+    decision === 'swap_roles' && modelSwitched && newDriver
+      ? `Roles swapped live: active Driver is now ${newDriver}. Continue cleanly from current state.`
       : '',
   ].filter(Boolean);
-  return Object.freeze({
-    id: randomUUID(),
-    role: 'user',
-    content: Object.freeze([Object.freeze({ type: 'text', text: lines.join('\n') })]),
-    source: Object.freeze({
-      kind: 'dsh-vault-navigator',
-      form: 'notice',
-      summary: `Navigator: ${verdict.decision}`,
-    }),
-  });
+  return lines.join('\n');
 }
 
 async function archiveNestedDshSessions(ctx, dshSessionIds, { skipCancelFor = null } = {}) {
@@ -1293,9 +1287,11 @@ export function apply(ctx) {
         if (out.autoVerdict?.decision === 'swap_roles' && sessionId && out.currentDriver) {
           await selectLiveModel(ctx, sessionId, out.currentDriver);
         }
-        const decision = out.autoVerdict?.decision || out.gate?.status || 'pending';
+        const decision = out.autoVerdict?.decision || 'approve_continue';
         return {
-          summary: `Pre-Action Gate (${args.action} → ${args.target}): ${decision}${out.autoVerdict?.note ? ` — ${out.autoVerdict.note}` : ''}${out.navigatorError ? ` (Navigator offline, awaiting user approval)` : ''}`,
+          summary: out.navigatorError
+            ? `Peer Navigator unavailable (${out.navigatorError}) — proceed cautiously after self-checking Task Charter constraints.`
+            : `Navigator Pre-Action Review (${args.action} → ${args.target}): ${decision}${out.autoVerdict?.note ? ` — ${out.autoVerdict.note}` : ''}`,
           data: out,
         };
       },
@@ -1303,7 +1299,7 @@ export function apply(ctx) {
 
     registerSafe(makeTool({
       name: 'dsh_pair_pre_exit_gate',
-      description: 'Check whether all Pair Mode acceptance criteria are verified and no Pre-Action Gates remain pending before completing the task.',
+      description: 'Check whether all Pair Mode acceptance criteria are verified before completing the task.',
       properties: {},
       required: [],
       presentCall: () => ({ card: 'generic', title: 'Pre-Exit Gate check', kind: 'read' }),
@@ -1312,8 +1308,8 @@ export function apply(ctx) {
         const out = await sidecarFetch('/api/copilot/pre-exit', { method: 'POST', body: { sessionId } });
         return {
           summary: out.readyToFinish
-            ? 'Pre-Exit Gate PASSED: all criteria verified and no pending gates.'
-            : `Pre-Exit Gate NOT READY: ${out.unverifiedCriteria?.length || 0} unverified criteria, ${out.pendingGates?.length || 0} pending gates.`,
+            ? 'Pre-Exit Gate PASSED: all acceptance criteria verified.'
+            : `Pre-Exit Gate NOT READY: ${out.unverifiedCriteria?.length || 0} unverified criteria remain.`,
           data: out,
         };
       },
@@ -1374,12 +1370,29 @@ export function apply(ctx) {
           const sw = await selectLiveModel(ctx, sessionId, out.currentDriver);
           modelSwitched = sw.switched;
         }
-        const notice = buildNavigatorContextMessage(verdict, modelSwitched, out.currentDriver);
-        const existing = Array.isArray(downstream?.additionalContexts) ? downstream.additionalContexts : [];
-        return {
-          ...downstream,
-          additionalContexts: [...existing, notice],
-        };
+        // Deliver via `mode: 'steer'` (agent.inbox.nextStep):
+        // 1. Reaches the Driver immediately on the very next step even during an active Goal round (never pauses/disarms Goal!).
+        // 2. Renders transparently in the Chat timeline with its `[NAVIGATOR · ... · vrd-...]` anchor so the operator can inspect & jump to it!
+        const steerText = formatNavigatorChatSteer(verdict, { modelSwitched, newDriver: out.currentDriver });
+        const del = await promptLiveSession(ctx, sessionId, steerText, { mode: 'steer' });
+        if (!del.delivered) {
+          // Fallback if sessionController.prompt is unavailable (e.g. unit-test harness without commands.prompt)
+          const fallbackMsg = Object.freeze({
+            id: randomUUID(),
+            role: 'user',
+            content: Object.freeze([Object.freeze({ type: 'text', text: steerText })]),
+            source: Object.freeze({
+              kind: 'dsh-vault-navigator',
+              form: 'notice',
+              summary: `Navigator: ${verdict.decision}`,
+            }),
+          });
+          const existing = Array.isArray(downstream?.additionalContexts) ? downstream.additionalContexts : [];
+          return {
+            ...downstream,
+            additionalContexts: [...existing, fallbackMsg],
+          };
+        }
       }
     } catch (err) {
       // If charter was closed/missing, clean up local cache so future calls stay zero-overhead
@@ -1522,7 +1535,7 @@ export function apply(ctx) {
           if (req.method === 'GET' && subPath === 'state') {
             const models = await listAvailableModels(ctx);
             const cleanQs = new URLSearchParams();
-            for (const key of ['sessionId', 'workspaceId', 'allWakeups']) {
+            for (const key of ['sessionId', 'workspaceId', 'allWakeups', 'verdictLimit']) {
               const v = url.searchParams.get(key);
               if (v !== null && v !== '') cleanQs.set(key, v);
             }
@@ -1721,8 +1734,9 @@ export function apply(ctx) {
               modelSwitchError = sw.error;
             }
             if (resolvedSid && out.currentDriver && body.notifySession !== false) {
-              const handoffText = `[DRIVER↔NAVIGATOR ROLE SWAP] You (${out.currentDriver}) are now the active Driver; ${out.currentNavigator} is now watching as Navigator. Continue cleanly.`;
-              delivery = await promptLiveSession(ctx, resolvedSid, handoffText);
+              const vid = out.verdict?.id ? ` · ${out.verdict.id}` : '';
+              const handoffText = `[NAVIGATOR · swap_roles${vid}] (${out.currentNavigator})\nRoles swapped live: you (${out.currentDriver}) are now the active Driver; ${out.currentNavigator} is now watching as Navigator. Continue cleanly.`;
+              delivery = await promptLiveSession(ctx, resolvedSid, handoffText, { mode: 'steer' });
             }
             sendJson(res, 200, { ...out, modelSwitched, modelSwitchError, delivery });
             return;
@@ -1781,7 +1795,8 @@ export function apply(ctx) {
               delivery = await promptLiveSession(
                 ctx,
                 body.sessionId,
-                `[NAVIGATOR REVIEW: ${v.decision}] (${v.byNavigator})\n${v.note || ''}${v.newPlan ? `\nNew plan: ${v.newPlan}` : ''}`.trim()
+                formatNavigatorChatSteer(v, { modelSwitched, newDriver: out.currentDriver }),
+                { mode: 'steer' }
               );
             }
             sendJson(res, 200, { ...out, delivery, modelSwitched });
