@@ -425,13 +425,14 @@ function formatNavigatorChatSteer(verdict, { modelSwitched = false, newDriver = 
   const decision = verdict?.decision || 'steer';
   const vid = verdict?.id ? ` · ${verdict.id}` : '';
   const nav = verdict?.byNavigator ? ` (${verdict.byNavigator})` : '';
+  const prevDriver = verdict?.againstDriver || 'previous Driver';
   const lines = [
     `[NAVIGATOR · ${decision}${vid}]${nav}`,
-    verdict?.note ? String(verdict.note).trim() : '',
-    verdict?.newPlan ? `Suggested plan: ${String(verdict.newPlan).trim()}` : '',
     decision === 'swap_roles' && modelSwitched && newDriver
-      ? `Roles swapped live: active Driver is now ${newDriver}. Continue cleanly from current state.`
+      ? `LIVE ROLE HANDOFF: You (${newDriver}) are now the active Driver; ${prevDriver} is now watching as Navigator. Stop the previous unproductive pattern and execute the new plan immediately.`
       : '',
+    verdict?.note ? String(verdict.note).trim() : '',
+    verdict?.newPlan ? `New plan: ${String(verdict.newPlan).trim()}` : '',
   ].filter(Boolean);
   return lines.join('\n');
 }
@@ -476,7 +477,7 @@ const RUNTIME_PROMPT_TEXT = [
   '',
   '1. **Turn & Wakeup Model**: Ending your turn without calling a tool stops execution completely — nobody will resume you automatically. Whenever you start a background job, long build, server, or async wait that you must check later, ALWAYS call `dsh_wakeup_schedule` (`timer`, `job_pid`, or `file_change`) BEFORE ending your turn.',
   '2. **Nested Sessions**: For independent sub-tasks that deserve clean isolated context or parallel execution, call `dsh_nested_spawn` to create a real nested child session (it appears directly under your session in the Left Sidebar and has its own context & subagents). Check existing children with `dsh_nested_list` and **reuse** an active child via `dsh_nested_message` for follow-up work instead of spawning duplicates. For one-shot tasks, set `auto_close: true` on `dsh_nested_spawn`, or call `dsh_nested_close(session_ids=[...])` once you have finished using a child session so the sidebar stays tidy (transcripts remain safely archived). After spawning nested children, either call `dsh_nested_wait` to wait for their results OR end your turn cleanly (children automatically steer/wake you as soon as they call `dsh_nested_status`). Do NOT pass `dsh_nested_spawn` session IDs to `wait_agent` (that is only for built-in subagents). If you are a nested child session, always report completion or blockers upward via `dsh_nested_status`.',
-  '3. **Pair Mode (`Driver ↔ Navigator`)**: Two peer models can oversee this session together. When Pair Mode is active (or requested by the user), call `dsh_pair_charter` once to set a concise goal, acceptance criteria, and constraints. Your tool steps are monitored automatically in the background by the peer Navigator — you do NOT need to report every step manually. Before irreversible external side effects (emails, messages, public posts, destructive deletes/APIs), call `dsh_pair_pre_action_gate`; before finishing a paired task, call `dsh_pair_pre_exit_gate`.',
+  '3. **Pair Mode (`Driver ↔ Navigator`)**: Two equal peer models oversee this session together. When Pair Mode is active (or requested by the user), call `dsh_pair_charter` once to set a concise goal, acceptance criteria, and constraints. Your tool steps are monitored automatically in the background by the peer Navigator — you do NOT need to report every step manually. Treat incoming `[NAVIGATOR · steer]` and `[NAVIGATOR · interrupt_and_redirect]` messages as high-priority peer directives that you MUST address immediately; if you ignore repeated interventions, the Navigator will trigger `swap_roles` and take over the live Driver seat. Before irreversible external side effects (emails, messages, public posts, destructive deletes/APIs), call `dsh_pair_pre_action_gate`; before finishing a paired task, call `dsh_pair_pre_exit_gate`.',
   '4. **Resource Guard (`rguard`)**: Whole-tree RAM protection is active on this machine. For legitimately memory-heavy commands (builds, compilers, ML, large test suites), wrap them with `ram-allow <GB> --note "<reason>" -- <command>`. Use `dsh_rguard_status` to check current memory or recent OOM stops.',
 ].join('\n');
 
@@ -1351,7 +1352,7 @@ export function apply(ctx) {
       const { status, summary } = extractResultInfo(result);
       const out = await sidecarFetch('/api/copilot/step', {
         method: 'POST',
-        timeoutMs: 12000,
+        timeoutMs: 55000,
         body: {
           sessionId,
           tool: toolName,

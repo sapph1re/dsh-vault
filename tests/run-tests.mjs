@@ -1852,6 +1852,47 @@ await test('navigator-llm & copilot: recovers truncated JSON, retries empty reas
     const p2 = await (await fetch(`${base}/api/state?sessionId=s-page&verdictLimit=20`)).json();
     assert.equal(p2.copilot.totalVerdicts, 15);
     assert.equal(p2.copilot.recentVerdicts.length, 15);
+
+    // 7. Navigator digest memory: includes recentVerdicts & consecutiveInterventions, emits escalation trigger at >=2, resets on swap_roles!
+    await fetch(`${base}/api/copilot/charter`, {
+      method: 'POST',
+      headers: jsonHdr,
+      body: JSON.stringify({ sessionId: 's-esc', goal: 'Escalation test', cadenceSteps: 1, driverModel: 'venice/m-a', navigatorModel: 'venice/m-b' }),
+    });
+    await fetch(`${base}/api/copilot/verdict`, {
+      method: 'POST',
+      headers: jsonHdr,
+      body: JSON.stringify({ sessionId: 's-esc', decision: 'steer', note: 'Stop polling #1' }),
+    });
+    await fetch(`${base}/api/copilot/verdict`, {
+      method: 'POST',
+      headers: jsonHdr,
+      body: JSON.stringify({ sessionId: 's-esc', decision: 'interrupt_and_redirect', note: 'Still polling #2' }),
+    });
+    const stepEsc = await (await fetch(`${base}/api/copilot/step`, {
+      method: 'POST',
+      headers: jsonHdr,
+      body: JSON.stringify({ sessionId: 's-esc', tool: 'bash', target: 'sleep 280', status: 'ok', autoReview: false }),
+    })).json();
+    assert.equal(stepEsc.stepResult.digestForNavigator.consecutiveInterventions, 2);
+    assert.equal(stepEsc.stepResult.digestForNavigator.recentVerdicts.length, 2);
+    assert.equal(stepEsc.stepResult.digestForNavigator.recentVerdicts[0].note, 'Stop polling #1');
+    assert.equal(stepEsc.stepResult.digestForNavigator.recentVerdicts[1].note, 'Still polling #2');
+    assert.ok(
+      stepEsc.stepResult.triggers.some((t) => t.includes('driver_ignored_prior_interventions(2_consecutive)')),
+      `Expected escalation trigger; got ${JSON.stringify(stepEsc.stepResult.triggers)}`
+    );
+    await fetch(`${base}/api/copilot/verdict`, {
+      method: 'POST',
+      headers: jsonHdr,
+      body: JSON.stringify({ sessionId: 's-esc', decision: 'swap_roles', note: 'Taking over' }),
+    });
+    const stepAfterSwap = await (await fetch(`${base}/api/copilot/step`, {
+      method: 'POST',
+      headers: jsonHdr,
+      body: JSON.stringify({ sessionId: 's-esc', tool: 'bash', target: 'new-plan', status: 'ok', autoReview: false }),
+    })).json();
+    assert.equal(stepAfterSwap.stepResult.digestForNavigator.consecutiveInterventions, 0, 'swap_roles must reset consecutiveInterventions');
   } finally {
     await sidecar.stop();
     fs.rmSync(tmpState, { recursive: true, force: true });

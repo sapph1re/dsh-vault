@@ -165,6 +165,7 @@ export class PeerCopilotEngine {
       createdAt: new Date().toISOString(),
       stepsSinceLastReview: 0,
       consecutiveErrors: 0,
+      consecutiveInterventions: 0,
       swapCount: 0,
       recentSteps: [],
     };
@@ -319,6 +320,9 @@ export class PeerCopilotEngine {
     if (isExternalSideEffect) {
       triggers.push('external_side_effect_recorded');
     }
+    if (triggers.length > 0 && (charter.consecutiveInterventions || 0) >= 2) {
+      triggers.push(`driver_ignored_prior_interventions(${charter.consecutiveInterventions}_consecutive)`);
+    }
 
     this.store.save();
     this.onEvent({ type: 'step_recorded', charterId: charter.id, sessionId: charter.sessionId, step, triggers });
@@ -420,6 +424,11 @@ export class PeerCopilotEngine {
       charter.navigatorModel = prevDriver;
       charter.swapCount += 1;
       charter.consecutiveErrors = 0;
+      charter.consecutiveInterventions = 0;
+    } else if (decision === 'approve_continue') {
+      charter.consecutiveInterventions = 0;
+    } else if (decision === 'steer' || decision === 'interrupt_and_redirect') {
+      charter.consecutiveInterventions = (charter.consecutiveInterventions || 0) + 1;
     } else if (decision === 'escalate_to_user') {
       charter.status = 'escalated_to_user';
     }
@@ -468,6 +477,18 @@ export class PeerCopilotEngine {
 
   buildNavigatorDigest(charterId = null, sessionId = null) {
     const charter = this._requireCharter(charterId, sessionId);
+    const recentVerdicts = this.store.data.verdicts
+      .filter((v) => v.charterId === charter.id)
+      .slice(0, 6)
+      .reverse()
+      .map((v) => ({
+        at: v.at,
+        byNavigator: v.byNavigator,
+        againstDriver: v.againstDriver,
+        decision: v.decision,
+        note: String(v.note || '').slice(0, 260),
+        newPlan: v.newPlan ? String(v.newPlan).slice(0, 200) : null,
+      }));
     return {
       charterId: charter.id,
       sessionId: charter.sessionId,
@@ -479,7 +500,9 @@ export class PeerCopilotEngine {
       navigatorModel: charter.navigatorModel,
       stepsSinceLastReview: charter.stepsSinceLastReview,
       consecutiveErrors: charter.consecutiveErrors,
+      consecutiveInterventions: charter.consecutiveInterventions || 0,
       swapCount: charter.swapCount,
+      recentVerdicts,
       recentSteps: charter.recentSteps.slice(-10),
     };
   }
