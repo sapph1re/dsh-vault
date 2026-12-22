@@ -164,9 +164,11 @@ export class PeerCopilotEngine {
       status: 'active',
       createdAt: new Date().toISOString(),
       stepsSinceLastReview: 0,
+      stepsSinceLastSwap: 0,
       consecutiveErrors: 0,
       consecutiveInterventions: 0,
       swapCount: 0,
+      lastSwapAt: null,
       recentSteps: [],
     };
 
@@ -282,9 +284,11 @@ export class PeerCopilotEngine {
    */
   reportStep({ charterId, sessionId = null, tool, target = '', summary = '', status = 'ok', isExternalSideEffect = false }) {
     const charter = this._requireCharter(charterId, sessionId);
+    const currentEpoch = charter.swapCount || 0;
     const step = {
       at: new Date().toISOString(),
       driver: charter.driverModel,
+      swapEpoch: currentEpoch,
       tool: String(tool || 'tool'),
       target: String(target || ''),
       summary: String(summary || '').slice(0, 400),
@@ -297,9 +301,10 @@ export class PeerCopilotEngine {
       charter.recentSteps = charter.recentSteps.slice(-40);
     }
     charter.stepsSinceLastReview += 1;
+    charter.stepsSinceLastSwap = (charter.stepsSinceLastSwap || 0) + 1;
     charter.consecutiveErrors = status === 'error' ? charter.consecutiveErrors + 1 : 0;
 
-    // Zero-token heuristic triggers
+    // Zero-token heuristic triggers (isolated to current swapEpoch so a new Driver never inherits the previous Driver's loop!)
     const triggers = [];
     if (charter.stepsSinceLastReview >= charter.cadenceSteps) {
       triggers.push(`cadence_reached(${charter.stepsSinceLastReview}_steps)`);
@@ -308,7 +313,8 @@ export class PeerCopilotEngine {
       triggers.push(`consecutive_errors(${charter.consecutiveErrors})`);
     }
     if (target) {
-      const lastWindow = charter.recentSteps.slice(-6);
+      const currentEpochSteps = charter.recentSteps.filter((s) => (s.swapEpoch ?? 0) === currentEpoch);
+      const lastWindow = currentEpochSteps.slice(-6);
       const sameTargetCount = lastWindow.filter((s) => s.tool === tool && s.target === target).length;
       if (sameTargetCount >= MAX_SAME_TARGET_REPEATS) {
         triggers.push(`repeated_target_loop(${tool}:${target} x${sameTargetCount})`);
@@ -404,6 +410,7 @@ export class PeerCopilotEngine {
       decision,
       note,
       newPlan,
+      swapEpoch: decision === 'swap_roles' ? (charter.swapCount || 0) + 1 : (charter.swapCount || 0),
       at: new Date().toISOString(),
     };
 
@@ -423,6 +430,8 @@ export class PeerCopilotEngine {
       charter.driverModel = charter.navigatorModel;
       charter.navigatorModel = prevDriver;
       charter.swapCount += 1;
+      charter.lastSwapAt = record.at;
+      charter.stepsSinceLastSwap = 0;
       charter.consecutiveErrors = 0;
       charter.consecutiveInterventions = 0;
     } else if (decision === 'approve_continue') {
@@ -477,6 +486,15 @@ export class PeerCopilotEngine {
 
   buildNavigatorDigest(charterId = null, sessionId = null) {
     const charter = this._requireCharter(charterId, sessionId);
+    const currentEpoch = charter.swapCount || 0;
+    const currentDriverSteps = charter.recentSteps
+      .filter((s) => (s.swapEpoch ?? 0) === currentEpoch)
+      .slice(-10);
+    const preSwapContextSteps = currentEpoch > 0
+      ? charter.recentSteps
+          .filter((s) => (s.swapEpoch ?? 0) < currentEpoch)
+          .slice(-3)
+      : [];
     const recentVerdicts = this.store.data.verdicts
       .filter((v) => v.charterId === charter.id)
       .slice(0, 6)
@@ -488,6 +506,8 @@ export class PeerCopilotEngine {
         decision: v.decision,
         note: String(v.note || '').slice(0, 260),
         newPlan: v.newPlan ? String(v.newPlan).slice(0, 200) : null,
+        fromBeforeLastSwap: currentEpoch > 0 && (v.swapEpoch ?? 0) < currentEpoch,
+        isLastSwapEvent: currentEpoch > 0 && v.decision === 'swap_roles' && v.swapEpoch === currentEpoch,
       }));
     return {
       charterId: charter.id,
@@ -499,11 +519,16 @@ export class PeerCopilotEngine {
       driverModel: charter.driverModel,
       navigatorModel: charter.navigatorModel,
       stepsSinceLastReview: charter.stepsSinceLastReview,
+      stepsSinceLastSwap: charter.stepsSinceLastSwap || 0,
+      lastSwapAt: charter.lastSwapAt || null,
       consecutiveErrors: charter.consecutiveErrors,
       consecutiveInterventions: charter.consecutiveInterventions || 0,
-      swapCount: charter.swapCount,
+      swapCount: currentEpoch,
       recentVerdicts,
-      recentSteps: charter.recentSteps.slice(-10),
+      currentDriverSteps,
+      ...(preSwapContextSteps.length > 0 ? { preSwapContextSteps } : {}),
+      // Legacy alias kept strictly scoped to currentDriverSteps so Navigator never blames the new Driver for pre-swap steps!
+      recentSteps: currentDriverSteps,
     };
   }
 }

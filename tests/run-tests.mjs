@@ -1882,17 +1882,45 @@ await test('navigator-llm & copilot: recovers truncated JSON, retries empty reas
       stepEsc.stepResult.triggers.some((t) => t.includes('driver_ignored_prior_interventions(2_consecutive)')),
       `Expected escalation trigger; got ${JSON.stringify(stepEsc.stepResult.triggers)}`
     );
+    // Simulate pre-swap repeated loop by Model A (3x same target), then swap_roles!
+    await fetch(`${base}/api/copilot/step`, {
+      method: 'POST',
+      headers: jsonHdr,
+      body: JSON.stringify({ sessionId: 's-esc', tool: 'bash', target: 'sleep 280', status: 'ok', autoReview: false }),
+    });
+    await fetch(`${base}/api/copilot/step`, {
+      method: 'POST',
+      headers: jsonHdr,
+      body: JSON.stringify({ sessionId: 's-esc', tool: 'bash', target: 'sleep 280', status: 'ok', autoReview: false }),
+    });
     await fetch(`${base}/api/copilot/verdict`, {
       method: 'POST',
       headers: jsonHdr,
       body: JSON.stringify({ sessionId: 's-esc', decision: 'swap_roles', note: 'Taking over' }),
     });
+    // First step by NEW Driver (Model B) touching same tool/target MUST NOT trigger repeated_target_loop from Model A's pre-swap steps,
+    // and digest must isolate currentDriverSteps from preSwapContextSteps & tag pre-swap verdicts!
     const stepAfterSwap = await (await fetch(`${base}/api/copilot/step`, {
       method: 'POST',
       headers: jsonHdr,
-      body: JSON.stringify({ sessionId: 's-esc', tool: 'bash', target: 'new-plan', status: 'ok', autoReview: false }),
+      body: JSON.stringify({ sessionId: 's-esc', tool: 'bash', target: 'sleep 280', status: 'ok', autoReview: false }),
     })).json();
-    assert.equal(stepAfterSwap.stepResult.digestForNavigator.consecutiveInterventions, 0, 'swap_roles must reset consecutiveInterventions');
+    assert.ok(
+      !stepAfterSwap.stepResult.triggers.some((t) => t.startsWith('repeated_target_loop')),
+      `New Driver must NOT inherit old Driver's pre-swap repeated_target_loop; got ${JSON.stringify(stepAfterSwap.stepResult.triggers)}`
+    );
+    const postDigest = stepAfterSwap.stepResult.digestForNavigator;
+    assert.equal(postDigest.consecutiveInterventions, 0, 'swap_roles must reset consecutiveInterventions');
+    assert.equal(postDigest.swapCount, 1);
+    assert.equal(postDigest.stepsSinceLastSwap, 1);
+    assert.ok(postDigest.lastSwapAt);
+    assert.equal(postDigest.currentDriverSteps.length, 1, 'currentDriverSteps must only contain post-swap steps');
+    assert.equal(postDigest.currentDriverSteps[0].driver, 'venice/m-b');
+    assert.ok(postDigest.preSwapContextSteps.length > 0 && postDigest.preSwapContextSteps.every((s) => s.driver === 'venice/m-a'));
+    const swapVrd = postDigest.recentVerdicts.find((v) => v.decision === 'swap_roles');
+    const preVrd = postDigest.recentVerdicts.find((v) => v.note === 'Stop polling #1');
+    assert.equal(swapVrd?.isLastSwapEvent, true);
+    assert.equal(preVrd?.fromBeforeLastSwap, true);
   } finally {
     await sidecar.stop();
     fs.rmSync(tmpState, { recursive: true, force: true });
