@@ -1,6 +1,6 @@
 {
-  "pinnedVersion": "0.3.0-rc.4",
+  "pinnedVersion": "0.3.0-rc.5",
   "upstreamRepo": "deepseek-ai/deepseek-harness",
-  "lastAuditedAt": "2026-12-19",
-  "notes": "Audited v0.2.3-alpha.4 through v0.3.0-rc.4 upstream; locally verified with /Applications/DeepSeek Harness.app (0.3.0-rc.2)"
+  "lastAuditedAt": "2026-12-23",
+  "notes": "Auto-verified clean by cloud privacy & MCP canary (0 telemetry, 0 FS leaks)"
 }
