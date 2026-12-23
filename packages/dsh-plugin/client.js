@@ -670,6 +670,7 @@ window.__ModuleLoader__.load({
      */
     function jumpToVerdictInChat(verdict) {
       if (!verdict || typeof document === 'undefined') return false;
+      window.__dshvAllowScrollUntil = Date.now() + 900;
       const vid = verdict.id || '';
       let target = vid ? document.querySelector(`[data-dshv-verdict-id="${String(vid).replace(/["\\]/g, '\\$&')}"]`) : null;
 
@@ -2663,6 +2664,207 @@ window.__ModuleLoader__.load({
       );
     }
 
+    // ── Smart Chat Scroll Guard (prevents unwanted snap-to-bottom when reading history!) ──
+    function startChatScrollGuard() {
+      if (typeof document === 'undefined' || typeof window === 'undefined') return () => {};
+      let disposed = false;
+      let rafId = null;
+      const restorers = new Map(); // HTMLElement -> () => void
+      const pinnedAway = new WeakMap(); // HTMLElement -> boolean
+
+      const allowUntil = (ms) => {
+        const until = Date.now() + ms;
+        if (!window.__dshvAllowScrollUntil || until > window.__dshvAllowScrollUntil) {
+          window.__dshvAllowScrollUntil = until;
+        }
+      };
+
+      const isAllowedNow = () => Date.now() <= (window.__dshvAllowScrollUntil || 0);
+
+      const onGlobalClick = (e) => {
+        const t = e.target;
+        if (!t || typeof t.closest !== 'function') return;
+        // Switching sessions in Left Sidebar -> allow initial scroll restore
+        if (t.closest('[data-row-key^="session:"]')) {
+          allowUntil(900);
+          return;
+        }
+        // Clicking DSH's own "Return to bottom" button inside conversation pane (NOT composer submit, NOT our popovers)
+        const btn = t.closest('button');
+        if (
+          btn &&
+          !btn.closest('.dshv-popover') &&
+          !btn.closest('[data-composer-seat]') &&
+          !btn.closest('form') &&
+          (btn.closest('[data-conversation-scroll]') || btn.closest('main'))
+        ) {
+          const label = `${btn.getAttribute('aria-label') || ''} ${btn.getAttribute('title') || ''} ${btn.textContent || ''}`.trim();
+          const looksLikeScrollToBottom = /bottom|latest|newest|down|tail|вниз|конец/i.test(label)
+            || (label === '' && btn.querySelector('svg') && !btn.closest('article') && !btn.closest('[data-dshv-nav-msg]'));
+          if (looksLikeScrollToBottom) {
+            allowUntil(700);
+            for (const el of restorers.keys()) pinnedAway.set(el, false);
+          }
+        }
+      };
+
+      const attachGuard = (el) => {
+        if (!el || restorers.has(el)) return;
+        const proto = Object.getPrototypeOf(el);
+        const scrollTopDesc =
+          Object.getOwnPropertyDescriptor(Element.prototype, 'scrollTop') ||
+          (proto ? Object.getOwnPropertyDescriptor(proto, 'scrollTop') : null);
+        if (!scrollTopDesc?.get || !scrollTopDesc?.set) return;
+
+        const origGet = () => scrollTopDesc.get.call(el);
+        const origSet = (v) => scrollTopDesc.set.call(el, v);
+        const origScrollTo = typeof el.scrollTo === 'function' ? el.scrollTo.bind(el) : null;
+
+        const shouldBlockDownwardTailJump = (nextTop) => {
+          if (isAllowedNow()) return false;
+          if (!Number.isFinite(nextTop)) return false;
+          const currentTop = origGet();
+          const floor = Math.max(0, el.scrollHeight - el.clientHeight);
+          const distFromBottom = floor - currentTop;
+          const targetDistFromBottom = floor - nextTop;
+          // Only block downward jumps aiming at the bottom tail (preserves upward scroll & history-prepend anchoring!)
+          const aimingAtTail = nextTop > currentTop + 12 && targetDistFromBottom <= 120;
+          if (!aimingAtTail) return false;
+          return Boolean(pinnedAway.get(el)) || distFromBottom > 40;
+        };
+
+        const onWheel = (ev) => {
+          if (ev.deltaY < 0) {
+            pinnedAway.set(el, true);
+          } else if (ev.deltaY > 0) {
+            const floor = Math.max(0, el.scrollHeight - el.clientHeight);
+            if (floor - origGet() <= 28) pinnedAway.set(el, false);
+          }
+        };
+        const onScroll = () => {
+          const floor = Math.max(0, el.scrollHeight - el.clientHeight);
+          const dist = floor - origGet();
+          if (dist > 48) pinnedAway.set(el, true);
+          else if (dist <= 24) pinnedAway.set(el, false);
+        };
+        const onKeyDown = (ev) => {
+          if (ev.key === 'ArrowUp' || ev.key === 'PageUp' || ev.key === 'Home') {
+            pinnedAway.set(el, true);
+          } else if (ev.key === 'End') {
+            allowUntil(500);
+            pinnedAway.set(el, false);
+          }
+        };
+
+        try {
+          Object.defineProperty(el, 'scrollTop', {
+            configurable: true,
+            get: () => origGet(),
+            set: (val) => {
+              const num = Number(val);
+              if (shouldBlockDownwardTailJump(num)) return;
+              origSet(val);
+            },
+          });
+        } catch {
+          return;
+        }
+
+        if (origScrollTo) {
+          el.scrollTo = function guardedScrollTo(arg1, arg2) {
+            let nextTop = NaN;
+            let isSmooth = false;
+            if (arg1 && typeof arg1 === 'object') {
+              if (arg1.top !== undefined) nextTop = Number(arg1.top);
+              isSmooth = arg1.behavior === 'smooth';
+            } else if (arg2 !== undefined) {
+              nextTop = Number(arg2);
+            }
+            if (shouldBlockDownwardTailJump(nextTop)) {
+              // Settle DSH's ScrollFollow controller cleanly so `this.target` doesn't stay stuck
+              if (isSmooth) {
+                queueMicrotask(() => {
+                  try { el.dispatchEvent(new Event('scrollend')); } catch {}
+                });
+              }
+              return;
+            }
+            return origScrollTo(arg1, arg2);
+          };
+        }
+
+        el.addEventListener('wheel', onWheel, { passive: true });
+        el.addEventListener('scroll', onScroll, { passive: true });
+        el.addEventListener('keydown', onKeyDown, { passive: true });
+        el.setAttribute('data-dshv-scroll-guarded', '1');
+
+        restorers.set(el, () => {
+          el.removeEventListener('wheel', onWheel);
+          el.removeEventListener('scroll', onScroll);
+          el.removeEventListener('keydown', onKeyDown);
+          el.removeAttribute('data-dshv-scroll-guarded');
+          try { delete el.scrollTop; } catch {}
+          if (origScrollTo) {
+            try { delete el.scrollTo; } catch {}
+          }
+        });
+      };
+
+      const scan = () => {
+        rafId = null;
+        if (disposed) return;
+        // Primary: official DSH conversation scrollport (`[data-conversation-scroll]`)
+        const primary = document.querySelectorAll('[data-conversation-scroll]');
+        if (primary.length > 0) {
+          for (const el of primary) attachGuard(el);
+        } else {
+          // Fallback for DSH 0.2.x if data-conversation-scroll is absent
+          const spacer = document.querySelector('[data-chat-turn-spacer]');
+          let cur = spacer?.parentElement || null;
+          while (cur && cur !== document.body) {
+            const ov = window.getComputedStyle?.(cur)?.overflowY || '';
+            if (ov === 'auto' || ov === 'scroll') {
+              attachGuard(cur);
+              break;
+            }
+            cur = cur.parentElement;
+          }
+        }
+        // Prune detached elements
+        for (const [el, restore] of [...restorers.entries()]) {
+          if (!el.isConnected) {
+            restore();
+            restorers.delete(el);
+          }
+        }
+      };
+
+      const schedule = () => {
+        if (disposed || rafId !== null) return;
+        rafId = typeof requestAnimationFrame === 'function' ? requestAnimationFrame(scan) : setTimeout(scan, 32);
+      };
+
+      document.addEventListener('click', onGlobalClick, true);
+      let obs = null;
+      if (typeof MutationObserver !== 'undefined' && document.body) {
+        obs = new MutationObserver(schedule);
+        obs.observe(document.body, { childList: true, subtree: true });
+      }
+      schedule();
+
+      return () => {
+        disposed = true;
+        document.removeEventListener('click', onGlobalClick, true);
+        if (obs) obs.disconnect();
+        if (rafId !== null) {
+          if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafId);
+          else clearTimeout(rafId);
+        }
+        for (const restore of restorers.values()) { try { restore(); } catch {} }
+        restorers.clear();
+      };
+    }
+
     // ── Cordis Client Plugin Registration ────────────────────────────────────
     return {
       name: 'dsh-vault-plugin-client',
@@ -2687,6 +2889,7 @@ window.__ModuleLoader__.load({
         ctx.effect(() => () => hub.dispose(), 'dsh-vault-plugin: event hub');
         ctx.effect(() => startSidebarTreeSync(hub), 'dsh-vault-plugin: sidebar tree sync');
         ctx.effect(() => startChatSteerHighlighter(), 'dsh-vault-plugin: chat steer highlighter');
+        ctx.effect(() => startChatScrollGuard(), 'dsh-vault-plugin: chat scroll guard');
 
         // 1. Minimalist Header Utilities (Pair + conditional Wake + RAM Guard mini-bar)
         ctx.effect(() => ctx.slots.inject('conversation.session.header.utilities', () => ctx.slots.register({
