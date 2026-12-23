@@ -2,15 +2,24 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import { AtomicJsonStore } from './store.mjs';
 
-const DEFAULT_CADENCE_STEPS = 6;
+const DEFAULT_CADENCE_STEPS = 12;
+const MIN_CADENCE_STEPS = 3;
+const MAX_CADENCE_STEPS = 50;
 const MAX_CONSECUTIVE_ERRORS = 3;
 const MAX_SAME_TARGET_REPEATS = 3;
+
+function clampCadence(val, fallback = DEFAULT_CADENCE_STEPS) {
+  const n = Number(val);
+  if (!Number.isFinite(n) || n < 1) return fallback;
+  return Math.max(1, Math.min(MAX_CADENCE_STEPS, Math.floor(n)));
+}
 
 export class PeerCopilotEngine {
   constructor(stateDir, onEvent = () => {}) {
     this.store = new AtomicJsonStore(path.join(stateDir, 'copilot.json'), {
       activeCharterId: null,
       preferredNavigatorModel: null,
+      preferredCadenceSteps: DEFAULT_CADENCE_STEPS,
       chartersBySession: {},
       charters: {},
       gates: [],
@@ -31,6 +40,19 @@ export class PeerCopilotEngine {
     this.store.data.preferredNavigatorModel = String(model);
     this.store.save();
     return this.store.data.preferredNavigatorModel;
+  }
+
+  getPreferredCadenceSteps() {
+    return clampCadence(this.store.data.preferredCadenceSteps, DEFAULT_CADENCE_STEPS);
+  }
+
+  setPreferredCadenceSteps(steps) {
+    const n = Number(steps);
+    if (!Number.isFinite(n) || n < 1) return this.getPreferredCadenceSteps();
+    const clamped = Math.max(MIN_CADENCE_STEPS, Math.min(MAX_CADENCE_STEPS, Math.floor(n)));
+    this.store.data.preferredCadenceSteps = clamped;
+    this.store.save();
+    return clamped;
   }
 
   getCharterForSession(sessionId) {
@@ -92,6 +114,7 @@ export class PeerCopilotEngine {
         ),
         recentVerdicts: allSessionVerdicts.slice(0, safeLimit),
         totalVerdicts: allSessionVerdicts.length,
+        preferredCadenceSteps: this.getPreferredCadenceSteps(),
       };
     }
 
@@ -105,6 +128,7 @@ export class PeerCopilotEngine {
       pendingGates: this.store.data.gates.filter((g) => g.status === 'pending'),
       recentVerdicts: this.store.data.verdicts.slice(0, safeLimit),
       totalVerdicts: this.store.data.verdicts.length,
+      preferredCadenceSteps: this.getPreferredCadenceSteps(),
     };
   }
 
@@ -119,7 +143,7 @@ export class PeerCopilotEngine {
     highRiskActions = ['send_email', 'send_message', 'submit_form', 'http_post', 'http_delete', 'delete_file'],
     driverModel = 'model-a',
     navigatorModel = 'model-b',
-    cadenceSteps = DEFAULT_CADENCE_STEPS,
+    cadenceSteps = null,
   }) {
     if (!goal) throw new Error('goal is required');
     // Auto-complete any previous active charter for the same sessionId & cancel its stale pending gates
@@ -158,9 +182,7 @@ export class PeerCopilotEngine {
       highRiskActions,
       driverModel,
       navigatorModel,
-      cadenceSteps: Number.isFinite(Number(cadenceSteps)) && Number(cadenceSteps) >= 1
-        ? Math.floor(Number(cadenceSteps))
-        : DEFAULT_CADENCE_STEPS,
+      cadenceSteps: clampCadence(cadenceSteps, this.getPreferredCadenceSteps()),
       status: 'active',
       createdAt: new Date().toISOString(),
       stepsSinceLastReview: 0,
@@ -232,7 +254,11 @@ export class PeerCopilotEngine {
       this.store.data.preferredNavigatorModel = String(navigatorModel);
     }
     if (cadenceSteps !== undefined && Number.isFinite(Number(cadenceSteps)) && Number(cadenceSteps) >= 1) {
-      charter.cadenceSteps = Math.floor(Number(cadenceSteps));
+      const nextCadence = clampCadence(cadenceSteps, this.getPreferredCadenceSteps());
+      charter.cadenceSteps = nextCadence;
+      if (nextCadence >= MIN_CADENCE_STEPS) {
+        this.store.data.preferredCadenceSteps = nextCadence;
+      }
     }
     this.store.save();
     this.onEvent({ type: 'charter_updated', charter, sessionId: charter.sessionId });
@@ -304,18 +330,18 @@ export class PeerCopilotEngine {
     charter.stepsSinceLastSwap = (charter.stepsSinceLastSwap || 0) + 1;
     charter.consecutiveErrors = status === 'error' ? charter.consecutiveErrors + 1 : 0;
 
-    // Zero-token heuristic triggers (isolated to current swapEpoch so a new Driver never inherits the previous Driver's loop!)
+    // Zero-token heuristic triggers (isolated to current swapEpoch + post-review window so steers never spam back-to-back!)
     const triggers = [];
     if (charter.stepsSinceLastReview >= charter.cadenceSteps) {
       triggers.push(`cadence_reached(${charter.stepsSinceLastReview}_steps)`);
     }
-    if (charter.consecutiveErrors >= MAX_CONSECUTIVE_ERRORS) {
+    if (charter.consecutiveErrors >= MAX_CONSECUTIVE_ERRORS && charter.stepsSinceLastReview >= 2) {
       triggers.push(`consecutive_errors(${charter.consecutiveErrors})`);
     }
-    if (target) {
+    if (target && charter.stepsSinceLastReview >= MAX_SAME_TARGET_REPEATS) {
       const currentEpochSteps = charter.recentSteps.filter((s) => (s.swapEpoch ?? 0) === currentEpoch);
-      const lastWindow = currentEpochSteps.slice(-6);
-      const sameTargetCount = lastWindow.filter((s) => s.tool === tool && s.target === target).length;
+      const sinceReviewWindow = currentEpochSteps.slice(-Math.min(6, charter.stepsSinceLastReview));
+      const sameTargetCount = sinceReviewWindow.filter((s) => s.tool === tool && s.target === target).length;
       if (sameTargetCount >= MAX_SAME_TARGET_REPEATS) {
         triggers.push(`repeated_target_loop(${tool}:${target} x${sameTargetCount})`);
       }

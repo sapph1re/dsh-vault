@@ -274,6 +274,31 @@ window.__ModuleLoader__.load({
   border-radius: 8px;
   padding: 7px 9px;
 }
+.dshv-cadence-box {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.dshv-cadence-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.dshv-range {
+  width: 100%;
+  height: 18px;
+  margin: 0;
+  accent-color: #0284c7;
+  cursor: pointer;
+}
+.dshv-cadence-scale {
+  display: flex;
+  justify-content: space-between;
+  font-size: 9.5px;
+  color: var(--dsw-alias-label-secondary, #64748b);
+  opacity: 0.78;
+}
 .dshv-role-k {
   font-size: 9.5px;
   font-weight: 600;
@@ -1079,7 +1104,9 @@ window.__ModuleLoader__.load({
       const [notice, setNotice] = useState(null);
       const [selectedNav, setSelectedNav] = useState('');
       const [showModelEdit, setShowModelEdit] = useState(false);
+      const [cadenceDraft, setCadenceDraft] = useState(12);
       const [verdictLimit, setVerdictLimit] = useState(10);
+      const cadenceTimerRef = useRef(null);
 
       const sessionIdRef = useRef(sessionId);
       sessionIdRef.current = sessionId;
@@ -1113,6 +1140,10 @@ window.__ModuleLoader__.load({
           );
           if (seq !== reqSeqRef.current || sessionIdRef.current !== targetSid) return;
           setState(data);
+          const srvCadence = Number(data?.copilot?.activeCharter?.cadenceSteps ?? data?.preferredCadenceSteps ?? data?.copilot?.preferredCadenceSteps);
+          if (Number.isFinite(srvCadence) && srvCadence >= 1) {
+            setCadenceDraft(srvCadence);
+          }
           const catalog = data.models || [];
           setSelectedNav((cur) => {
             if (cur && catalog.some((m) => m.key === cur)) return cur;
@@ -1236,6 +1267,61 @@ window.__ModuleLoader__.load({
         }
       };
 
+      const commitCadence = useCallback((steps) => {
+        const n = Math.max(4, Math.min(30, Math.round(Number(steps) || 12)));
+        if (!isPaired) {
+          apiJson('/pair/preferred-model', { method: 'POST', body: { cadenceSteps: n } }).catch(() => {});
+        } else if (sessionId) {
+          apiJson('/copilot/models', { method: 'POST', body: { sessionId, cadenceSteps: n } })
+            .then(() => loadPairState())
+            .catch((err) => setNotice({ tone: 'danger', text: err.message }));
+        }
+      }, [isPaired, sessionId, loadPairState]);
+
+      const handleCadenceInput = (e) => {
+        const val = Number(e.target.value);
+        setCadenceDraft(val);
+        if (cadenceTimerRef.current) clearTimeout(cadenceTimerRef.current);
+        cadenceTimerRef.current = setTimeout(() => {
+          cadenceTimerRef.current = null;
+          commitCadence(val);
+        }, 220);
+      };
+
+      useEffect(() => () => {
+        if (cadenceTimerRef.current) clearTimeout(cadenceTimerRef.current);
+      }, []);
+
+      const cadenceTag = cadenceDraft <= 8 ? 'Frequent' : cadenceDraft <= 16 ? 'Balanced' : 'Relaxed';
+      const renderCadenceSlider = () => h(
+        'div',
+        { className: 'dshv-cadence-box' },
+        h(
+          'div',
+          { className: 'dshv-cadence-head' },
+          h('label', { className: 'dshv-label', style: { margin: 0 } }, 'Check frequency'),
+          h('span', { className: 'dshv-muted dshv-mono', style: { fontSize: 10.5 } }, `every ${cadenceDraft} steps · ${cadenceTag}`)
+        ),
+        h('input', {
+          type: 'range',
+          className: 'dshv-range',
+          min: 4,
+          max: 30,
+          step: 2,
+          value: Math.max(4, Math.min(30, cadenceDraft)),
+          disabled: !sidecarOnline,
+          title: 'How many Driver tool calls between automatic Navigator checks',
+          onChange: handleCadenceInput,
+        }),
+        h(
+          'div',
+          { className: 'dshv-cadence-scale' },
+          h('span', null, 'Frequent (4)'),
+          h('span', null, 'Balanced (12)'),
+          h('span', null, 'Relaxed (30)')
+        )
+      );
+
       const pillLabel = isPaired
         ? (compact ? `${driverDisplay} ↔ ${navDisplay}` : `${driverDisplay} ↔ ${navDisplay}`)
         : 'Pair';
@@ -1317,6 +1403,7 @@ window.__ModuleLoader__.load({
                           )
                         : h('div', { className: 'dshv-muted' }, selectedNav || 'Using configured default Navigator')
                     ),
+                    renderCadenceSlider(),
                     h(
                       'div',
                       { className: 'dshv-muted' },
@@ -1429,6 +1516,8 @@ window.__ModuleLoader__.load({
                         )
                       : null,
 
+                    renderCadenceSlider(),
+
                     charter?.goal
                       ? h(
                           'div',
@@ -1515,7 +1604,7 @@ window.__ModuleLoader__.load({
                               )
                             : null
                         )
-                      : h('div', { className: 'dshv-muted' }, `Watching steps (every ${charter?.cadenceSteps || 6} calls, loops & errors).`)
+                      : h('div', { className: 'dshv-muted' }, `Watching steps (every ${charter?.cadenceSteps || cadenceDraft || 12} calls, loops & errors).`)
                   )
             )
           : null

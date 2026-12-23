@@ -320,6 +320,7 @@ export function createSidecarServer({
       res.end(JSON.stringify({
         badges: buildBadges(),
         preferredNavigatorModel: copilot.getPreferredNavigatorModel(),
+        preferredCadenceSteps: copilot.getPreferredCadenceSteps(),
         rguardSummary: rguardMetrics.getSummary(),
       }));
       return;
@@ -340,6 +341,7 @@ export function createSidecarServer({
         workspaceId,
         copilot: copilot.getState({ sessionId, verdictLimit }),
         preferredNavigatorModel: copilot.getPreferredNavigatorModel(),
+        preferredCadenceSteps: copilot.getPreferredCadenceSteps(),
         sessions: sessions.getState(null, { sessionId, workspaceId }),
         navigator: navigatorLlm.getInfo(),
         wakeups: wakeups.list(null, { sessionId: showAllWakeups ? null : sessionId }),
@@ -510,6 +512,9 @@ export function createSidecarServer({
         if (body.navigatorModel) {
           copilot.setPreferredNavigatorModel(body.navigatorModel);
         }
+        if (body.cadenceSteps !== undefined && !body.charterId && !body.sessionId) {
+          copilot.setPreferredCadenceSteps(body.cadenceSteps);
+        }
         if (body.charterId || body.sessionId) {
           charter = copilot.updateCharter(body);
         }
@@ -518,6 +523,7 @@ export function createSidecarServer({
           ok: true,
           navigator: navigatorLlm.getInfo(),
           preferredNavigatorModel: copilot.getPreferredNavigatorModel(),
+          preferredCadenceSteps: copilot.getPreferredCadenceSteps(),
           charter,
         }));
       } catch (err) {

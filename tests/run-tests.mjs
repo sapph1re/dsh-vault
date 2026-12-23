@@ -1212,7 +1212,7 @@ await test('sidecar v2: /api/rguard, auto-step review & cooldown, pre-action-gat
         cadenceSteps: 'not-a-number',
       }),
     })).json();
-    assert.equal(ch.cadenceSteps, 6, 'NaN cadenceSteps must fall back safely to default 6');
+    assert.equal(ch.cadenceSteps, 12, 'NaN cadenceSteps must fall back safely to default 12');
 
     await fetch(`${base}/api/copilot/criterion`, {
       method: 'POST',
@@ -1973,6 +1973,39 @@ await test('navigator-llm & copilot: recovers truncated JSON, retries empty reas
     const preVrd = postDigest.recentVerdicts.find((v) => v.note === 'Stop polling #1');
     assert.equal(swapVrd?.isLastSwapEvent, true);
     assert.equal(preVrd?.fromBeforeLastSwap, true);
+
+    // 8. Preferred cadence persistence & anti-spam post-review window on repeated_target_loop
+    const prefCad = await (await fetch(`${base}/api/copilot/models`, {
+      method: 'POST',
+      headers: jsonHdr,
+      body: JSON.stringify({ cadenceSteps: 18 }),
+    })).json();
+    assert.equal(prefCad.preferredCadenceSteps, 18);
+    const chNew = await (await fetch(`${base}/api/copilot/charter`, {
+      method: 'POST',
+      headers: jsonHdr,
+      body: JSON.stringify({ sessionId: 's-cadence', goal: 'Cadence default test' }),
+    })).json();
+    assert.equal(chNew.cadenceSteps, 18, 'New charter must inherit saved preferredCadenceSteps');
+    // 3 identical steps trigger repeated_target_loop; after a verdict resets stepsSinceLastReview=0, the very next identical step MUST NOT re-trigger immediately!
+    for (let i = 0; i < 3; i++) {
+      await fetch(`${base}/api/copilot/step`, {
+        method: 'POST',
+        headers: jsonHdr,
+        body: JSON.stringify({ sessionId: 's-cadence', tool: 'bash', target: 'npm test', status: 'ok', autoReview: false }),
+      });
+    }
+    await fetch(`${base}/api/copilot/verdict`, {
+      method: 'POST',
+      headers: jsonHdr,
+      body: JSON.stringify({ sessionId: 's-cadence', decision: 'steer', note: 'Try verbose flag' }),
+    });
+    const nextStep = await (await fetch(`${base}/api/copilot/step`, {
+      method: 'POST',
+      headers: jsonHdr,
+      body: JSON.stringify({ sessionId: 's-cadence', tool: 'bash', target: 'npm test', status: 'ok', autoReview: false }),
+    })).json();
+    assert.equal(nextStep.stepResult.needsNavigatorReview, false, 'Must NOT re-trigger repeated_target_loop on the very next step after a review');
   } finally {
     await sidecar.stop();
     fs.rmSync(tmpState, { recursive: true, force: true });

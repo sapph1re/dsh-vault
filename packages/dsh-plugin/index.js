@@ -1618,7 +1618,7 @@ export function apply(ctx) {
                 constraints: Array.isArray(body.constraints) ? body.constraints : [],
                 driverModel,
                 navigatorModel,
-                cadenceSteps: Number(body.cadenceSteps || 6),
+                ...(body.cadenceSteps !== undefined ? { cadenceSteps: Number(body.cadenceSteps) } : {}),
               },
             });
             activePairSessions.add(sid);
@@ -1626,11 +1626,14 @@ export function apply(ctx) {
             return;
           }
 
-          // Remember preferred Navigator model even when Pair Mode is OFF
+          // Remember preferred Navigator model & cadence even when Pair Mode is OFF
           if (subPath === 'pair/preferred-model') {
+            const payload = {};
+            if (body.navigatorModel) payload.navigatorModel = body.navigatorModel;
+            if (body.cadenceSteps !== undefined) payload.cadenceSteps = body.cadenceSteps;
             const out = await sidecarFetch('/api/copilot/models', {
               method: 'POST',
-              body: { navigatorModel: body.navigatorModel },
+              body: payload,
             });
             if (body.navigatorModel) preferredNavigatorCache = body.navigatorModel;
             sendJson(res, 200, out);
