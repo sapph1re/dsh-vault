@@ -788,6 +788,58 @@ time.sleep(5)
   }
 });
 
+// 15b. Whole-tree RAM watchdog (macOS): split-memory parallel children (neither >= 55% childShare) MUST kill heaviest child, NEVER root host!
+await test('watchdog (macOS): parallel split-RAM children (<55% each) kills heaviest child and keeps root host alive', async () => {
+  const watchdogBin = path.join(REPO_ROOT, 'bin', 'rguard-watchdog');
+  if (process.platform !== 'darwin' || !fs.existsSync(watchdogBin)) return 'SKIP';
+
+  const rootProc = spawn('python3', [
+    '-u', '-c',
+    `import subprocess, sys, time
+c1 = subprocess.Popen([sys.executable, "-c", "import time; b = bytearray(75*1024*1024); time.sleep(15)"])
+c2 = subprocess.Popen([sys.executable, "-c", "import time; b = bytearray(90*1024*1024); time.sleep(15)"])
+print(f"CHILDREN:{c1.pid},{c2.pid}", flush=True)
+while c1.poll() is None and c2.poll() is None:
+    time.sleep(0.1)
+print(f"POLL:{c1.poll()},{c2.poll()}", flush=True)
+time.sleep(1.5)
+print(f"ROOT_SURVIVED:{c1.poll()},{c2.poll()}", flush=True)
+for c in (c1, c2):
+    if c.poll() is None: c.kill()
+`,
+  ], { stdio: ['ignore', 'pipe', 'pipe'] });
+
+  let rootOut = '';
+  rootProc.stdout.on('data', (d) => { rootOut += d.toString(); });
+
+  const wdProc = spawn(watchdogBin, [
+    '--root-pid', String(rootProc.pid),
+    '--warn-mb', '80',
+    '--term-mb', '125',
+    '--kill-mb', '350',
+    '--interval-ms', '150',
+    '--term-grace-s', '1',
+    '--child-share', '0.60',
+    '--no-notify',
+  ], { stdio: ['ignore', 'ignore', 'pipe'] });
+
+  try {
+    const deadline = Date.now() + 8000;
+    while (!rootOut.includes('ROOT_SURVIVED:') && rootProc.exitCode === null && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    assert.ok(rootOut.includes('ROOT_SURVIVED:'), `Root host must survive split-RAM children (never killed!); rootOut=${rootOut}`);
+    // Heavier child (c2, 90 MB) must be killed while lighter child (c1, 75 MB) survives!
+    const m = /POLL:([^,]+),([^\s]+)/.exec(rootOut);
+    assert.ok(m, `Expected POLL line; rootOut=${rootOut}`);
+    assert.equal(m[1], 'None', `Lighter child c1 should survive once heavier c2 is killed; rootOut=${rootOut}`);
+    assert.notEqual(m[2], 'None', `Heavier child c2 must be killed; rootOut=${rootOut}`);
+  } finally {
+    try { wdProc.kill('SIGTERM'); } catch {}
+    try { rootProc.kill('SIGKILL'); } catch {}
+  }
+});
+
 // 16. ram-allow (macOS): carves heavy command out of main tree & bash shim, and still enforces its own ceiling!
 await test('watchdog + ram-allow (macOS): carves allowed job out of default limit and enforces per-unit limit', async () => {
   const watchdogBin = path.join(REPO_ROOT, 'bin', 'rguard-watchdog');

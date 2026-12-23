@@ -171,10 +171,17 @@ func readPhysFootprint(_ pid: pid_t) -> UInt64 {
     return ret == 0 ? rusage.ri_phys_footprint : 0
 }
 
-func readProcName(_ pid: pid_t) -> String {
+func readProcPath(_ pid: pid_t) -> String {
     var pathBuf = [CChar](repeating: 0, count: Int(MAXPATHLEN))
     if proc_pidpath(pid, &pathBuf, UInt32(pathBuf.count)) > 0 {
-        let full = String(cString: pathBuf)
+        return String(cString: pathBuf)
+    }
+    return ""
+}
+
+func readProcName(_ pid: pid_t) -> String {
+    let full = readProcPath(pid)
+    if !full.isEmpty {
         let base = URL(fileURLWithPath: full).lastPathComponent
         if !base.isEmpty { return base }
     }
@@ -300,11 +307,39 @@ func loadAllowRecords(dir: String?, capGB: Double, procs: [pid_t: ProcEntry]) ->
     return out
 }
 
-// MARK: - Recursive Culprit Isolation
+// MARK: - Protected Host Infrastructure & Recursive Culprit Isolation
 
-/// Recursively drills down from `startPid` into any child subtree that accounts for >= `childShare`
-/// of the current node's total footprint. This avoids killing Electron main or `dsh-desktop-host`
-/// when a runaway Python/Node/Chromium descendant is the true culprit!
+/// Collects the protected host infrastructure skeleton starting at `rootPid`:
+/// `rootPid` itself (e.g. Electron main) plus any contiguous descendant whose binary
+/// lives inside `DeepSeek Harness.app/Contents/` (Electron Helpers + `dsh desktop host`).
+/// Agent-spawned shells/scripts/tools live outside the app bundle and are ALWAYS killable.
+func collectProtectedHostPids(
+    rootPid: pid_t,
+    included: Set<pid_t>,
+    children: [pid_t: [pid_t]]
+) -> Set<pid_t> {
+    var protected: Set<pid_t> = [rootPid]
+    var queue: [pid_t] = [rootPid]
+    while !queue.isEmpty {
+        let cur = queue.removeFirst()
+        for k in (children[cur] ?? []) {
+            if !included.contains(k) || protected.contains(k) { continue }
+            let binPath = readProcPath(k)
+            if binPath.contains("DeepSeek Harness.app/Contents/") {
+                protected.insert(k)
+                queue.append(k)
+            }
+        }
+    }
+    return protected
+}
+
+/// Never kills `rootPid` or protected DeepSeek Harness host infrastructure (`Electron`,
+/// `Helpers`, `dsh desktop host`). Instead:
+///   1. Finds all top-level unprotected agent workload subtrees beneath the protected host skeleton.
+///   2. Picks the heaviest agent workload (even when multiple parallel jobs each use < `childShare`!).
+///   3. Recursively drills down inside that workload while a child accounts for >= `childShare`.
+///   4. If ZERO unprotected agent workloads exist, returns an empty PID list so the host stays alive.
 func isolateCulprit(
     startPid: pid_t,
     included: Set<pid_t>,
@@ -312,18 +347,20 @@ func isolateCulprit(
     children: [pid_t: [pid_t]],
     childShare: Double
 ) -> (pidsDeepestFirst: [pid_t], targetPid: pid_t, description: String) {
+    let protected = collectProtectedHostPids(rootPid: startPid, included: included, children: children)
+
     func subtreeSum(_ p: pid_t) -> (pids: [pid_t], bytes: UInt64) {
         var pids: [pid_t] = []
         var visited: Set<pid_t> = []
         var stack: [pid_t] = [p]
         var sum: UInt64 = 0
         while let cur = stack.popLast() {
-            if visited.contains(cur) || !included.contains(cur) { continue }
+            if visited.contains(cur) || !included.contains(cur) || protected.contains(cur) { continue }
             visited.insert(cur)
             pids.append(cur)
             sum += procs[cur]?.footprintBytes ?? 0
             if let kids = children[cur] {
-                for k in kids where included.contains(k) && !visited.contains(k) {
+                for k in kids where included.contains(k) && !visited.contains(k) && !protected.contains(k) {
                     stack.append(k)
                 }
             }
@@ -331,11 +368,32 @@ func isolateCulprit(
         return (pids, sum)
     }
 
-    var current = startPid
-    var currentInfo = subtreeSum(current)
+    // Find top-level killable agent workloads directly attached beneath the protected host skeleton
+    var agentRoots: [pid_t] = []
+    for p in protected {
+        for k in (children[p] ?? []) where included.contains(k) && !protected.contains(k) {
+            agentRoots.append(k)
+        }
+    }
 
+    guard !agentRoots.isEmpty else {
+        return ([], startPid, "protected host infra only (no agent child processes to stop)")
+    }
+
+    // Always start from the heaviest unprotected agent workload (prevents killing host when 2+ parallel jobs split RAM!)
+    var current = agentRoots[0]
+    var currentInfo = subtreeSum(current)
+    for r in agentRoots.dropFirst() {
+        let info = subtreeSum(r)
+        if info.bytes > currentInfo.bytes {
+            current = r
+            currentInfo = info
+        }
+    }
+
+    // Drill down inside the chosen agent workload to isolate a single runaway grandchild if >= childShare
     while currentInfo.bytes > 0 {
-        let kids = (children[current] ?? []).filter { included.contains($0) }
+        let kids = (children[current] ?? []).filter { included.contains($0) && !protected.contains($0) }
         var bestKid: pid_t? = nil
         var bestInfo: (pids: [pid_t], bytes: UInt64) = ([], 0)
         for k in kids {
@@ -353,11 +411,10 @@ func isolateCulprit(
         }
     }
 
+    let safePids = currentInfo.pids.filter { !protected.contains($0) }
     let name = readProcName(current)
-    let desc = current == startPid
-        ? "whole tree \(current) (\(name))"
-        : "culprit subtree \(current) (\(name), \(currentInfo.pids.count) proc(s))"
-    return (Array(currentInfo.pids.reversed()), current, desc)
+    let desc = "culprit subtree \(current) (\(name), \(safePids.count) proc(s))"
+    return (Array(safePids.reversed()), current, desc)
 }
 
 // MARK: - Safe Signaling (PID + start_time verified)
@@ -634,32 +691,51 @@ while !shouldStop {
                 children: children,
                 childShare: cfg.childShare
             )
-            var starts: [pid_t: StartTime] = [:]
-            for p in culpritPids { if let st = allProcs[p]?.start { starts[p] = st } }
-            let sig: Int32 = (tier == .kill) ? SIGKILL : SIGTERM
-            let verb = (tier == .kill) ? "SIGKILL" : "SIGTERM"
-            logLine("\(tier.label.uppercased()) tree at \(fmtGB(mainTotalBytes)) -> \(verb) \(desc)\(cfg.dryRun ? " (dry run)" : "")")
-            sendNotification(enabled: cfg.notify, title: "DSH Vault RAM Guard", message: "\(tier == .kill ? "Force-killed" : "Stopped") \(desc) at \(fmtGB(mainTotalBytes)).")
-            if let base = cfg.telemetryBaseUrl {
-                postJsonAsync(urlStr: "\(base)/api/rguard/event", payload: [
-                    "type": "killed",
-                    "source": "watchdog",
-                    "reason": tier == .kill ? "tree_memory_kill" : "tree_memory_term",
-                    "command": "whole-tree watchdog (root \(cfg.rootPid))",
-                    "offender": desc,
-                    "culprit_pid": Int(culpritPid),
-                    "mem_mb": fmtMB(mainTotalBytes),
-                    "limit_mb": cfg.termMB,
-                ])
-            }
-            if !cfg.dryRun {
-                let sent = safeSignal(pids: culpritPids, sig: sig, starts: starts)
-                logLine("  signalled \(sent.count) pid(s): \(sent.prefix(15))")
-                if sig == SIGTERM {
-                    pending.append(PendingEscalation(key: mainKey, deadline: now + cfg.termGraceS, pids: culpritPids, starts: starts))
+            if culpritPids.isEmpty {
+                if lastReportedTier < tier.rawValue {
+                    lastReportedTier = tier.rawValue
+                    logLine("PROTECTED HOST (\(tier.label.uppercased())) at \(fmtGB(mainTotalBytes)) — \(desc); refusing to kill host app")
+                    sendNotification(enabled: cfg.notify, title: "DSH Vault RAM Guard", message: "DeepSeek Harness host memory high (\(fmtGB(mainTotalBytes))), no child tasks to stop — keeping app alive.")
+                    if let base = cfg.telemetryBaseUrl {
+                        postJsonAsync(urlStr: "\(base)/api/rguard/event", payload: [
+                            "type": "warn",
+                            "source": "watchdog",
+                            "reason": "host_memory_high_no_children",
+                            "command": "DeepSeek Harness host",
+                            "offender": desc,
+                            "mem_mb": fmtMB(mainTotalBytes),
+                            "limit_mb": cfg.termMB,
+                        ])
+                    }
                 }
+            } else {
+                var starts: [pid_t: StartTime] = [:]
+                for p in culpritPids { if let st = allProcs[p]?.start { starts[p] = st } }
+                let sig: Int32 = (tier == .kill) ? SIGKILL : SIGTERM
+                let verb = (tier == .kill) ? "SIGKILL" : "SIGTERM"
+                logLine("\(tier.label.uppercased()) tree at \(fmtGB(mainTotalBytes)) -> \(verb) \(desc)\(cfg.dryRun ? " (dry run)" : "")")
+                sendNotification(enabled: cfg.notify, title: "DSH Vault RAM Guard", message: "\(tier == .kill ? "Force-killed" : "Stopped") \(desc) at \(fmtGB(mainTotalBytes)).")
+                if let base = cfg.telemetryBaseUrl {
+                    postJsonAsync(urlStr: "\(base)/api/rguard/event", payload: [
+                        "type": "killed",
+                        "source": "watchdog",
+                        "reason": tier == .kill ? "tree_memory_kill" : "tree_memory_term",
+                        "command": "whole-tree watchdog (root \(cfg.rootPid))",
+                        "offender": desc,
+                        "culprit_pid": Int(culpritPid),
+                        "mem_mb": fmtMB(mainTotalBytes),
+                        "limit_mb": cfg.termMB,
+                    ])
+                }
+                if !cfg.dryRun {
+                    let sent = safeSignal(pids: culpritPids, sig: sig, starts: starts)
+                    logLine("  signalled \(sent.count) pid(s): \(sent.prefix(15))")
+                    if sig == SIGTERM {
+                        pending.append(PendingEscalation(key: mainKey, deadline: now + cfg.termGraceS, pids: culpritPids, starts: starts))
+                    }
+                }
+                lastReportedTier = tier.rawValue
             }
-            lastReportedTier = tier.rawValue
         }
     }
 
@@ -713,25 +789,32 @@ while !shouldStop {
                 children: children,
                 childShare: cfg.childShare
             )
-            var starts: [pid_t: StartTime] = [:]
-            for p in culpritPids { if let st = allProcs[p]?.start { starts[p] = st } }
-            logLine("CRITICAL PRESSURE (lvl \(pressureLevel)): stopping \(desc) at \(fmtGB(mainTotalBytes))")
-            sendNotification(enabled: cfg.notify, title: "DSH Vault RAM Guard", message: "macOS memory pressure critical: stopping \(desc) (\(fmtGB(mainTotalBytes))).")
-            if let base = cfg.telemetryBaseUrl {
-                postJsonAsync(urlStr: "\(base)/api/rguard/event", payload: [
-                    "type": "killed",
-                    "source": "watchdog",
-                    "reason": "macos_critical_memory_pressure",
-                    "command": "whole-tree watchdog (root \(cfg.rootPid))",
-                    "offender": desc,
-                    "culprit_pid": Int(culpritPid),
-                    "mem_mb": fmtMB(mainTotalBytes),
-                    "pressure_level": Int(pressureLevel),
-                ])
-            }
-            if !cfg.dryRun {
-                _ = safeSignal(pids: culpritPids, sig: SIGTERM, starts: starts)
-                pending.append(PendingEscalation(key: mainKey, deadline: now + cfg.termGraceS, pids: culpritPids, starts: starts))
+            if culpritPids.isEmpty {
+                if lastReportedTier < 2 {
+                    lastReportedTier = 2
+                    logLine("CRITICAL PRESSURE (lvl \(pressureLevel)): \(desc) at \(fmtGB(mainTotalBytes)) — refusing to kill host app")
+                }
+            } else {
+                var starts: [pid_t: StartTime] = [:]
+                for p in culpritPids { if let st = allProcs[p]?.start { starts[p] = st } }
+                logLine("CRITICAL PRESSURE (lvl \(pressureLevel)): stopping \(desc) at \(fmtGB(mainTotalBytes))")
+                sendNotification(enabled: cfg.notify, title: "DSH Vault RAM Guard", message: "macOS memory pressure critical: stopping \(desc) (\(fmtGB(mainTotalBytes))).")
+                if let base = cfg.telemetryBaseUrl {
+                    postJsonAsync(urlStr: "\(base)/api/rguard/event", payload: [
+                        "type": "killed",
+                        "source": "watchdog",
+                        "reason": "macos_critical_memory_pressure",
+                        "command": "whole-tree watchdog (root \(cfg.rootPid))",
+                        "offender": desc,
+                        "culprit_pid": Int(culpritPid),
+                        "mem_mb": fmtMB(mainTotalBytes),
+                        "pressure_level": Int(pressureLevel),
+                    ])
+                }
+                if !cfg.dryRun {
+                    _ = safeSignal(pids: culpritPids, sig: SIGTERM, starts: starts)
+                    pending.append(PendingEscalation(key: mainKey, deadline: now + cfg.termGraceS, pids: culpritPids, starts: starts))
+                }
             }
         }
     }
